@@ -133,8 +133,8 @@ function Sync-Exporter {
 }
 
 # The hand-off folder's permissions, each a fresh, protected list (nothing inherited from ProgramData), owned by SYSTEM:
-#   root, stage and each job in in\<id>: SYSTEM and Administrators full, the exporter's user read
-#   in, out, work ("box"): the same, plus the user may add items to the folder and change what it adds, but can't
+#   root, stage, in and each job in in\<id>: SYSTEM and Administrators full, the exporter's user read only
+#   out, work ("box"): the same, plus the user may add items to the folder and change what it adds, but can't
 #     delete or replace the folder itself; each box holds a .keep file the user can only read, so none can be emptied
 #     and turned into a junction
 $sidSystem = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
@@ -172,10 +172,10 @@ function Test-HandoffAcl([string]$p, [Security.Principal.SecurityIdentifier]$u) 
 # its permissions in the same call, so no one can get in between.
 function Sync-Handoff([string]$user) {
   $u = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier])
-  $boxes = 'in', 'out', 'work'
+  $boxes = 'out', 'work'
   if (Test-Path -LiteralPath $handoff) {
     $ok = Test-HandoffAcl $handoff $u
-    foreach ($n in @($boxes) + 'stage') { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff $n) $u) }
+    foreach ($n in @($boxes) + 'stage', 'in') { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff $n) $u) }
     foreach ($n in $boxes) { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff "$n\.keep") $u) }
     if ($ok) { return $true }
     $aside = "$handoff.untrusted-$((Get-Date).ToString('yyyyMMddHHmmss'))"
@@ -185,7 +185,7 @@ function Sync-Handoff([string]$user) {
   }
   [void][IO.Directory]::CreateDirectory($handoff, (New-HandoffAcl $u 'root'))
   if (-not (Test-HandoffAcl $handoff $u)) { throw 'the new hand-off folder is not ours' }
-  [void][IO.Directory]::CreateDirectory((Join-Path $handoff 'stage'), (New-HandoffAcl $u 'root'))
+  foreach ($n in 'stage', 'in') { [void][IO.Directory]::CreateDirectory((Join-Path $handoff $n), (New-HandoffAcl $u 'root')) }
   foreach ($n in $boxes) {
     $d = Join-Path $handoff $n
     # Made read-only for the user first, given its .keep, and only then opened for adding.
@@ -205,7 +205,56 @@ function Test-ExporterAlive {
   (Test-Path $f) -and ((Get-Date) - (Get-Item $f).LastWriteTime).TotalMinutes -lt 3
 }
 
-# The exporter's user can write in in, out and work, so SYSTEM never follows a link it may have planted there: a path
+# Reads a file the exporter's user wrote, opening it once: never through a junction, symlink or hard link. The open
+# doesn't follow a link at the end, and the handle's final path must be the path asked for (so no folder on the way
+# was a link), with one name only (no hard link) and no reparse point. The bytes come from that same handle.
+if (-not $InDesign) {
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class DrummondHandoff {
+  [StructLayout(LayoutKind.Sequential)]
+  struct BHFI { public uint attrs; public long ct, at, wt; public uint vol, sizeHi, sizeLo, links, idxHi, idxLo; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle h, out BHFI info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder buf, uint len, uint flags);
+  public static byte[] ReadNoLink(string path, long max) {
+    string want = Path.GetFullPath(path);
+    // GENERIC_READ, share read, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT
+    SafeFileHandle h = CreateFileW(want, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+    if (h.IsInvalid) throw new IOException("can't open " + want + " (" + Marshal.GetLastWin32Error() + ")");
+    using (FileStream fs = new FileStream(h, FileAccess.Read)) {
+      BHFI i;
+      if (!GetFileInformationByHandle(h, out i)) throw new IOException("can't read the file's details");
+      if ((i.attrs & 0x400) != 0) throw new IOException(want + " is a link");
+      if ((i.attrs & 0x10) != 0) throw new IOException(want + " is a folder");
+      if (i.links != 1) throw new IOException(want + " has more than one name");
+      StringBuilder sb = new StringBuilder(1024);
+      uint n = GetFinalPathNameByHandleW(h, sb, 1024, 0);
+      if (n == 0 || n >= 1024) throw new IOException("can't read the file's final path");
+      string got = sb.ToString();
+      if (got.StartsWith(@"\\?\UNC\")) got = @"\\" + got.Substring(8);
+      else if (got.StartsWith(@"\\?\")) got = got.Substring(4);
+      if (!string.Equals(got, want, StringComparison.OrdinalIgnoreCase)) throw new IOException(want + " leads to " + got);
+      if (fs.Length > max) throw new IOException(want + " is too large");
+      byte[] b = new byte[fs.Length];
+      int off = 0;
+      while (off < b.Length) { int r = fs.Read(b, off, b.Length - off); if (r <= 0) break; off += r; }
+      if (off != b.Length) throw new IOException(want + " changed while being read");
+      return b;
+    }
+  }
+}
+'@
+}
+
+# The exporter's user can write in out and work, so SYSTEM never follows a link it may have planted there: a path
 # that is a junction or symlink is refused, and folders are removed with rd, which removes a junction without entering.
 function Test-Plain([string]$p) {
   $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
@@ -242,6 +291,8 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
   $stage = Join-Path $handoff "stage\$key"
   $user = [string](Get-ScheduledTask -TaskName 'Drummond InDesign export').Principal.UserId
   $u = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier])
+  # Only SYSTEM makes folders in in; one that isn't ours is never entered or removed.
+  if ((Test-Path -LiteralPath $inDir) -and -not (Test-HandoffAcl $inDir $u)) { throw "in\$key is not ours" }
   Remove-HandoffDir $inDir
   # A result left from an earlier try of the same file: the exporter clears it within a few seconds.
   $wait = (Get-Date).AddMinutes(1)
@@ -268,14 +319,14 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
     }
     Start-Sleep -Milliseconds 500
     $pdf = Join-Path $outDir 'output.pdf'
-    if (-not ((Test-PlainPath $res) -and (Test-PlainPath $pdf))) { Write-Log "job $id hand-off refused: a link in the out folder"; return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
-    $why = [string](Get-Content -Raw $res | ConvertFrom-Json).why
+    $refused = "We couldn't make the PDF from your InDesign file. Prepress will take a look."
+    try { $resBytes = [DrummondHandoff]::ReadNoLink($res, 1MB) } catch { Write-Log "job $id hand-off refused: $($_.Exception.Message)"; return $refused }
+    $why = [string]([Text.Encoding]::UTF8.GetString($resBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json).why
     if ($why) { return $why.Substring(0, [Math]::Min(500, $why.Length)) }
-    if (-not (Test-Path $pdf)) { return "We couldn't make the PDF from your InDesign file." }
-    if (-not (Test-PlainPath $pdf)) { return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
-    Copy-Item -Force $pdf $pdfOut
+    if (-not (Test-Path -LiteralPath $pdf)) { return "We couldn't make the PDF from your InDesign file." }
+    try { [IO.File]::WriteAllBytes($pdfOut, [DrummondHandoff]::ReadNoLink($pdf, 2GB - 1)) } catch { Write-Log "job $id hand-off refused: $($_.Exception.Message)"; return $refused }
     return ''
-  } finally { Remove-HandoffDir $inDir }   # SYSTEM's own tree; the exporter then removes out\<id>
+  } finally { if (-not (Test-Path -LiteralPath $inDir) -or (Test-HandoffAcl $inDir $u)) { Remove-HandoffDir $inDir } }   # SYSTEM's own tree; the exporter removes out\<id>
 }
 
 # Opens a customer zip into $dest, entry by entry. Every entry must land under $dest: no absolute paths, drive
