@@ -649,8 +649,8 @@ if ($InDesign) {
         Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "in\$($_.Name)")) -and ((Get-Date) - $_.CreationTime).TotalSeconds -gt 30 } |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
       # The exporter may only read in\<id> (the PitStop helper removes it), so it copies the job into work\<id>. A job with
-      # an out\<id> is already done.
-      $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "out\$($_.Name)")) } | Sort-Object LastWriteTime | Select-Object -First 1
+      # an out\<id>\result.json is done; an out\<id> without one was cut short (the exporter stopped mid-job), so it runs again.
+      $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "out\$($_.Name)\result.json")) } | Sort-Object LastWriteTime | Select-Object -First 1
       if ($next) {
         $key = $next.Name
         $dir = Join-Path $work $key
@@ -658,6 +658,7 @@ if ($InDesign) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         Copy-Item -LiteralPath (Join-Path $next.FullName 'input.src'), (Join-Path $next.FullName 'job.json') -Destination $dir
         $outDir = Join-Path $handoff "out\$key"
+        Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
         $why = ''
         try {
