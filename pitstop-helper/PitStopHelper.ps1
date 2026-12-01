@@ -231,7 +231,7 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 public static class DrummondHandoff {
   [StructLayout(LayoutKind.Sequential)]
-  struct BHFI { public uint attrs; public long ct, at, wt; public uint vol, sizeHi, sizeLo, links, idxHi, idxLo; }
+  struct BHFI { public uint attrs, ctLo, ctHi, atLo, atHi, wtLo, wtHi, vol, sizeHi, sizeLo, links, idxHi, idxLo; }   // FILETIME as two uints: native layout, links at offset 40
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
   [DllImport("kernel32.dll", SetLastError = true)]
@@ -291,7 +291,7 @@ function Test-PlainPath([string]$p) {
 # without entering it, and the parents are checked first.
 function Remove-HandoffDir([string]$p) {
   if (-not (Test-Path -LiteralPath $p)) { return }
-  if (-not (Test-PlainPath (Split-Path $p))) { Write-Log "not removing $p: a link on the way"; return }
+  if (-not (Test-PlainPath (Split-Path $p))) { Write-Log "not removing ${p}: a link on the way"; return }
   cmd /c rd /s /q "`"$p`"" 2>$null | Out-Null
 }
 
@@ -680,11 +680,13 @@ if ($InDesign) {
 Write-Log "helper started, portal $portal"
 do {
   try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
-  # InDesign jobs first, on their own lane, while the exporter is alive.
+  # One InDesign job, on its own lane, while the exporter is alive; then always one ordinary job, so an
+  # InDesign backlog never holds up regular PDF checks.
+  $busy = $false
   if ($inddClient -and $script:exporterOk -and (Test-ExporterAlive)) {
     try {
       $ir = $inddClient.GetAsync("$portal/api/pitstop/next?only=indd").Result
-      if ([int]$ir.StatusCode -eq 200) { Invoke-Job ($ir.Content.ReadAsStringAsync().Result | ConvertFrom-Json); continue }
+      if ([int]$ir.StatusCode -eq 200) { Invoke-Job ($ir.Content.ReadAsStringAsync().Result | ConvertFrom-Json); $busy = $true }
     } catch { Write-Log "indesign poll error: $($_.Exception.Message)" }
   }
   try {
@@ -697,5 +699,6 @@ do {
       Write-Log "portal answered $([int]$r.StatusCode)"
     }
   } catch { Write-Log "poll error: $($_.Exception.Message)" }
+  if ($busy) { continue }
   if (-not $Once) { Start-Sleep -Seconds ([int]$cfg.pollSeconds) }
 } while (-not $Once)
