@@ -19,9 +19,12 @@
 #   fetches this script from the portal (GET /api/pitstop/helper-script, same secret), keeps the old copy as
 #   PitStopHelper.ps1.before-update and restarts the task. Undo: copy that file back and restart the task.
 # Config: C:\ProgramData\DrummondPitStopHelper\config.json (written by Install-PitStopHelper.ps1).
-# InDesign: with -InDesign the script runs as the InDesign exporter (D320 c, F-1504): in a signed-in session (desktop
-#   InDesign can't run as SYSTEM), it takes only "indd" jobs (GET next?only=indd), opens the InDesign file from the
-#   package with desktop InDesign, exports PDF/X-4 (config "indesignPreset", default [PDF/X-4:2008]) and checks it.
+# InDesign: with -InDesign the script runs as the InDesign exporter (D320 c, F-1504) in a signed-in session (desktop
+#   InDesign can't run as SYSTEM). It never reads config.json or the secret and never calls the portal: the PitStop
+#   helper (SYSTEM) takes the "indd" jobs (GET next?only=indd, only while the exporter is alive) and hands each to it
+#   through C:\ProgramData\DrummondInDesignExport (in\<id>, out\<id>). The exporter opens the InDesign file from the
+#   package with desktop InDesign and exports PDF/X-4 (config "indesignPreset", default [PDF/X-4:2008]); the PitStop
+#   helper then checks the PDF like any other. The exporter's user may write only in that folder, never in the helper's.
 
 param(
   [string]$ConfigPath = "$env:ProgramData\DrummondPitStopHelper\config.json",
@@ -34,10 +37,21 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Net.Http
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$cfg = Get-Content -Raw $ConfigPath | ConvertFrom-Json
-$root = Split-Path $ConfigPath
-$work = Join-Path $root $(if ($InDesign) { 'work-indesign' } else { 'work' })
-$log = Join-Path $root $(if ($InDesign) { 'indesign.log' } else { 'helper.log' })
+# The hand-off folder between the PitStop helper (SYSTEM) and the InDesign exporter (the signed-in user).
+$handoff = Join-Path $env:ProgramData 'DrummondInDesignExport'
+if ($InDesign) {
+  # The exporter can't read the helper's folder (SYSTEM and Administrators only, and its task isn't elevated), so it
+  # takes its settings from settings.json, which the PitStop helper writes into the hand-off folder.
+  $cfg = Get-Content -Raw (Join-Path $handoff 'settings.json') | ConvertFrom-Json
+  $root = $handoff
+  $work = Join-Path $handoff 'work'
+  $log = Join-Path $work 'indesign.log'
+} else {
+  $cfg = Get-Content -Raw $ConfigPath | ConvertFrom-Json
+  $root = Split-Path $ConfigPath
+  $work = Join-Path $root 'work'
+  $log = Join-Path $root 'helper.log'
+}
 $inddProgId = if ($cfg.indesignProgId) { $cfg.indesignProgId } else { 'InDesign.Application' }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -54,20 +68,25 @@ function Get-Secret {
   [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'LocalMachine'))
 }
 
-$client = New-Object System.Net.Http.HttpClient
-$client.Timeout = [TimeSpan]::FromMinutes(10)
-$client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', (Get-Secret))
-$client.DefaultRequestHeaders.UserAgent.ParseAdd('DrummondPitStopHelper/2')
-# The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
-$toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
-# F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
-if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf' }
-# The InDesign exporter offers only "indd", and only when desktop InDesign is installed.
-if ($InDesign) { $toolNames = @(if ([type]::GetTypeFromProgID($inddProgId)) { 'indd' }) }
-$client.DefaultRequestHeaders.Add('X-Helper-Name', $(if ($InDesign) { 'indesign' } else { 'pitstop' }))
-$toolNames = $toolNames -join ','
-if ($toolNames) { $client.DefaultRequestHeaders.Add('X-Helper-Tools', $toolNames) }
-$portal = $cfg.portalUrl.TrimEnd('/')
+function New-PortalClient([string]$name, [string]$tools) {
+  $c = New-Object System.Net.Http.HttpClient
+  $c.Timeout = [TimeSpan]::FromMinutes(10)
+  $c.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', (Get-Secret))
+  $c.DefaultRequestHeaders.UserAgent.ParseAdd('DrummondPitStopHelper/2')
+  $c.DefaultRequestHeaders.Add('X-Helper-Name', $name)
+  if ($tools) { $c.DefaultRequestHeaders.Add('X-Helper-Tools', $tools) }
+  $c
+}
+if (-not $InDesign) {
+  # The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
+  $toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
+  # F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
+  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf' }
+  $client = New-PortalClient 'pitstop' ($toolNames -join ',')
+  # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
+  $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
+  $portal = $cfg.portalUrl.TrimEnd('/')
+}
 
 if ($SelfUpdate) {
   $new = $client.GetStringAsync("$portal/api/pitstop/helper-script").Result
@@ -84,6 +103,244 @@ if ($SelfUpdate) {
 }
 
 function Esc([string]$s) { [Security.SecurityElement]::Escape($s) }
+
+# Keeps the InDesign exporter task's hand-off folder set up (Sync-Handoff), writes the exporter's settings and a copy
+# of this script there, and points the task at that copy. The portal secret never goes there. The exporter's account
+# comes only from config.json ("indesignUser", which only SYSTEM and Administrators can write): a task that runs as
+# anyone else gets no hand-off, and InDesign jobs aren't taken.
+$script:exporterOk = $false
+function Get-IndesignSid {
+  if (-not $cfg.indesignUser) { return $null }
+  (New-Object Security.Principal.NTAccount ([string]$cfg.indesignUser)).Translate([Security.Principal.SecurityIdentifier])
+}
+function Sync-Exporter {
+  $script:exporterOk = $false
+  $t = Get-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue
+  if (-not $t) { return }
+  $want = Get-IndesignSid
+  if (-not $want) { if (-not $script:warnedUser) { Write-Log 'InDesign exporter off: config has no "indesignUser"'; $script:warnedUser = $true }; return }
+  $user = [string]$t.Principal.UserId
+  $got = try { (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier]) } catch { $null }
+  if (-not $got -or $got.Value -ne $want.Value) {
+    if ($script:warnedUser -ne $user) { Write-Log "InDesign exporter off: the task runs as $user, not the configured exporter account"; $script:warnedUser = $user }
+    return
+  }
+  if (-not (Sync-Handoff $want)) { return }
+  $set = [ordered]@{ indesignProgId = $cfg.indesignProgId; indesignPreset = $cfg.indesignPreset } | ConvertTo-Json -Compress
+  $setPath = Join-Path $handoff 'settings.json'
+  if (-not (Test-Path $setPath) -or (Get-Content -Raw $setPath).Trim() -ne $set) { Set-Content -Encoding UTF8 -Path $setPath -Value $set }
+  $copy = Join-Path $handoff 'PitStopHelper.ps1'
+  $restart = $false
+  if (-not (Test-Path $copy) -or (Get-FileHash $copy -Algorithm SHA256).Hash -ne (Get-FileHash $PSCommandPath -Algorithm SHA256).Hash) {
+    Copy-Item -Force $PSCommandPath $copy
+    Write-Log 'InDesign exporter script copied to the hand-off folder'
+    $restart = $true
+  }
+  $a = @($t.Actions)[0]
+  if ($a -and [string]$a.Arguments -notlike "*$copy*") {
+    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$copy`" -InDesign"
+    Set-ScheduledTask -TaskName 'Drummond InDesign export' -Action $act | Out-Null
+    Write-Log 'InDesign exporter task now runs the hand-off copy'
+    $restart = $true
+  }
+  if ($restart -and $t.State -ne 'Disabled') { Stop-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue }
+  $script:exporterOk = $true
+}
+
+# The hand-off folder's permissions, each a fresh, protected list (nothing inherited from ProgramData), owned by SYSTEM:
+#   root, stage, in and each job in in\<id>: SYSTEM and Administrators full, the exporter's user read only
+#   out, work ("box"): the same, plus the user may add items to the folder and change what it adds, but can't
+#     delete or replace the folder itself; each box holds a .keep file the user can only read, so none can be emptied
+#     and turned into a junction
+$sidSystem = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
+$sidAdmins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+function New-HandoffAcl([Security.Principal.SecurityIdentifier]$u, [string]$kind) {
+  $R = [Security.AccessControl.FileSystemRights]
+  $none = [Security.AccessControl.PropagationFlags]::None
+  $allow = [Security.AccessControl.AccessControlType]::Allow
+  if ($kind -eq 'keep') { $s = New-Object Security.AccessControl.FileSecurity; $inh = [Security.AccessControl.InheritanceFlags]::None }
+  else { $s = New-Object Security.AccessControl.DirectorySecurity; $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }
+  $s.SetAccessRuleProtection($true, $false)
+  $s.SetOwner($sidSystem)
+  foreach ($id in $sidSystem, $sidAdmins) { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $id, $R::FullControl, $inh, $none, $allow)) }
+  if ($kind -eq 'keep') { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Read, $inh, $none, $allow)) }
+  elseif ($kind -eq 'box') {
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, ($R::ReadAndExecute -bor $R::CreateFiles -bor $R::CreateDirectories), [Security.AccessControl.InheritanceFlags]::None, $none, $allow))
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Modify, $inh, [Security.AccessControl.PropagationFlags]::InheritOnly, $allow))
+  } else { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::ReadAndExecute, $inh, $none, $allow)) }
+  $s
+}
+# True when $p is a plain file or folder that SYSTEM or Administrators own, with a protected list naming no one but
+# SYSTEM, Administrators and the exporter's user.
+function Test-HandoffAcl([string]$p, [Security.Principal.SecurityIdentifier]$u) {
+  if (-not (Test-Path -LiteralPath $p) -or -not (Test-Plain $p)) { return $false }
+  $a = Get-Acl -LiteralPath $p
+  if (-not $a.AreAccessRulesProtected) { return $false }
+  if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $sidSystem.Value, $sidAdmins.Value) { return $false }
+  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($r.IdentityReference.Value -notin $sidSystem.Value, $sidAdmins.Value, $u.Value) { return $false }
+  }
+  return $true
+}
+# Checked on every poll. A hand-off folder that isn't exactly as set up here (someone else made it first, a list was
+# changed, a .keep is gone) is moved aside and never used, and a new one is made next time. A new folder is made with
+# its permissions in the same call, so no one can get in between.
+function Sync-Handoff([Security.Principal.SecurityIdentifier]$u) {
+  $boxes = 'out', 'work'
+  if (Test-Path -LiteralPath $handoff) {
+    $ok = Test-HandoffAcl $handoff $u
+    foreach ($n in @($boxes) + 'stage', 'in') { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff $n) $u) }
+    foreach ($n in $boxes) { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff "$n\.keep") $u) }
+    if ($ok) { return $true }
+    $aside = "$handoff.untrusted-$((Get-Date).ToString('yyyyMMddHHmmss'))"
+    [IO.Directory]::Move($handoff, $aside)
+    Write-Log "InDesign hand-off folder was not as set up; moved aside to $aside"
+    return $false
+  }
+  [void][IO.Directory]::CreateDirectory($handoff, (New-HandoffAcl $u 'root'))
+  if (-not (Test-HandoffAcl $handoff $u)) { throw 'the new hand-off folder is not ours' }
+  foreach ($n in 'stage', 'in') { [void][IO.Directory]::CreateDirectory((Join-Path $handoff $n), (New-HandoffAcl $u 'root')) }
+  foreach ($n in $boxes) {
+    $d = Join-Path $handoff $n
+    # Made read-only for the user first, given its .keep, and only then opened for adding.
+    [void][IO.Directory]::CreateDirectory($d, (New-HandoffAcl $u 'root'))
+    $keep = Join-Path $d '.keep'
+    [IO.File]::WriteAllText($keep, 'Keeps this folder from being emptied (F-1571).')
+    Set-Acl -LiteralPath $keep -AclObject (New-HandoffAcl $u 'keep')
+    Set-Acl -LiteralPath $d -AclObject (New-HandoffAcl $u 'box')
+  }
+  Write-Log "InDesign hand-off folder ready for $($cfg.indesignUser)"
+  return $true
+}
+
+# True while the exporter is running: it touches work\alive.txt every few seconds.
+function Test-ExporterAlive {
+  $f = Join-Path $handoff 'work\alive.txt'
+  (Test-Path $f) -and ((Get-Date) - (Get-Item $f).LastWriteTime).TotalMinutes -lt 3
+}
+
+# Reads a file the exporter's user wrote, opening it once: never through a junction, symlink or hard link. The open
+# doesn't follow a link at the end, and the handle's final path must be the path asked for (so no folder on the way
+# was a link), with one name only (no hard link) and no reparse point. The bytes come from that same handle.
+if (-not $InDesign) {
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class DrummondHandoff {
+  [StructLayout(LayoutKind.Sequential)]
+  struct BHFI { public uint attrs; public long ct, at, wt; public uint vol, sizeHi, sizeLo, links, idxHi, idxLo; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle h, out BHFI info);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder buf, uint len, uint flags);
+  public static byte[] ReadNoLink(string path, long max) {
+    string want = Path.GetFullPath(path);
+    // GENERIC_READ, share read, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT
+    SafeFileHandle h = CreateFileW(want, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+    if (h.IsInvalid) throw new IOException("can't open " + want + " (" + Marshal.GetLastWin32Error() + ")");
+    using (FileStream fs = new FileStream(h, FileAccess.Read)) {
+      BHFI i;
+      if (!GetFileInformationByHandle(h, out i)) throw new IOException("can't read the file's details");
+      if ((i.attrs & 0x400) != 0) throw new IOException(want + " is a link");
+      if ((i.attrs & 0x10) != 0) throw new IOException(want + " is a folder");
+      if (i.links != 1) throw new IOException(want + " has more than one name");
+      StringBuilder sb = new StringBuilder(1024);
+      uint n = GetFinalPathNameByHandleW(h, sb, 1024, 0);
+      if (n == 0 || n >= 1024) throw new IOException("can't read the file's final path");
+      string got = sb.ToString();
+      if (got.StartsWith(@"\\?\UNC\")) got = @"\\" + got.Substring(8);
+      else if (got.StartsWith(@"\\?\")) got = got.Substring(4);
+      if (!string.Equals(got, want, StringComparison.OrdinalIgnoreCase)) throw new IOException(want + " leads to " + got);
+      if (fs.Length > max) throw new IOException(want + " is too large");
+      byte[] b = new byte[fs.Length];
+      int off = 0;
+      while (off < b.Length) { int r = fs.Read(b, off, b.Length - off); if (r <= 0) break; off += r; }
+      if (off != b.Length) throw new IOException(want + " changed while being read");
+      return b;
+    }
+  }
+}
+'@
+}
+
+# The exporter's user can write in out and work, so SYSTEM never follows a link it may have planted there: a path
+# that is a junction or symlink is refused, and folders are removed with rd, which removes a junction without entering.
+function Test-Plain([string]$p) {
+  $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+  (-not $i) -or -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+# Every part of $p from the hand-off folder down must be a plain folder or file, checked just before each use.
+function Test-PlainPath([string]$p) {
+  $base = [IO.Path]::GetFullPath($handoff).TrimEnd('\')
+  $full = [IO.Path]::GetFullPath($p).TrimEnd('\')
+  if (-not $full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+  $cur = $base
+  if (-not (Test-Plain $cur)) { return $false }
+  foreach ($part in ($full.Substring($base.Length) -split '\\' | Where-Object { $_ })) {
+    $cur = Join-Path $cur $part
+    if (-not (Test-Plain $cur)) { return $false }
+  }
+  return $true
+}
+# Only for SYSTEM's own trees (stage\<id>, in\<id>), where the user can only read. rd removes a junction itself
+# without entering it, and the parents are checked first.
+function Remove-HandoffDir([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return }
+  if (-not (Test-PlainPath (Split-Path $p))) { Write-Log "not removing $p: a link on the way"; return }
+  cmd /c rd /s /q "`"$p`"" 2>$null | Out-Null
+}
+
+# The PitStop helper's side of an InDesign job: put the file in in\<id>, wait for out\<id>\result.json from the
+# exporter (15 minutes at most), and copy the PDF it made to $pdfOut. Returns '' or a sentence for the customer.
+# SYSTEM never deletes or writes in out\<id>, which the exporter's user owns: the exporter removes it once in\<id> is gone.
+function Invoke-Handoff($id, $src, $name, $pdfOut) {
+  $key = $id -replace '[^\w.-]', '_'
+  $inDir = Join-Path $handoff "in\$key"
+  $outDir = Join-Path $handoff "out\$key"
+  $stage = Join-Path $handoff "stage\$key"
+  $u = Get-IndesignSid
+  # Only SYSTEM makes folders in in; one that isn't ours is never entered or removed.
+  if ((Test-Path -LiteralPath $inDir) -and -not (Test-HandoffAcl $inDir $u)) { throw "in\$key is not ours" }
+  Remove-HandoffDir $inDir
+  # A result left from an earlier try of the same file: the exporter clears it within a few seconds.
+  $wait = (Get-Date).AddMinutes(1)
+  while (Test-Path -LiteralPath $outDir) {
+    if ((Get-Date) -gt $wait) { return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
+    Start-Sleep -Seconds 3
+  }
+  # The job is built in stage, where only SYSTEM and Administrators write, with its own protected permissions (the
+  # user may read), then moved into in in one step. Anything already at in\<id> makes the move fail.
+  Remove-HandoffDir $stage
+  if (-not (Test-PlainPath (Join-Path $handoff 'stage'))) { throw 'the stage folder is a link' }
+  [void][IO.Directory]::CreateDirectory($stage, (New-HandoffAcl $u 'root'))
+  if (-not (Test-HandoffAcl $stage $u)) { Remove-HandoffDir $stage; throw 'the stage folder for this job is not ours' }
+  Copy-Item -Force $src (Join-Path $stage 'input.src')
+  @{ name = [string]$name } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $stage 'job.json')
+  if (-not (Test-PlainPath (Join-Path $handoff 'in'))) { Remove-HandoffDir $stage; throw 'the in folder is a link' }
+  try { [IO.Directory]::Move($stage, $inDir) } catch { Remove-HandoffDir $stage; throw "could not hand the job over: $($_.Exception.Message)" }
+  try {
+    $until = (Get-Date).AddMinutes(15)
+    $res = Join-Path $outDir 'result.json'
+    while (-not (Test-Path $res)) {
+      if ((Get-Date) -gt $until) { return "We couldn't make the PDF from your InDesign file in time. Prepress will take a look." }
+      Start-Sleep -Seconds 3
+    }
+    Start-Sleep -Milliseconds 500
+    $pdf = Join-Path $outDir 'output.pdf'
+    $refused = "We couldn't make the PDF from your InDesign file. Prepress will take a look."
+    try { $resBytes = [DrummondHandoff]::ReadNoLink($res, 1MB) } catch { Write-Log "job $id hand-off refused: $($_.Exception.Message)"; return $refused }
+    $why = [string]([Text.Encoding]::UTF8.GetString($resBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json).why
+    if ($why) { return $why.Substring(0, [Math]::Min(500, $why.Length)) }
+    if (-not (Test-Path -LiteralPath $pdf)) { return "We couldn't make the PDF from your InDesign file." }
+    try { [IO.File]::WriteAllBytes($pdfOut, [DrummondHandoff]::ReadNoLink($pdf, 2GB - 1)) } catch { Write-Log "job $id hand-off refused: $($_.Exception.Message)"; return $refused }
+    return ''
+  } finally { if (-not (Test-Path -LiteralPath $inDir) -or (Test-HandoffAcl $inDir $u)) { Remove-HandoffDir $inDir } }   # SYSTEM's own tree; the exporter removes out\<id>
+}
 
 # Opens a customer zip into $dest, entry by entry. Every entry must land under $dest: no absolute paths, drive
 # letters, colons or '..' parts. Caps the entry count and the bytes written, counted as they are written.
@@ -330,7 +587,7 @@ function Invoke-Job($job) {
     if ($tool -and $job.tool -eq 'indd') {
       $src = Join-Path $dir 'input.src'
       Move-Item -Force $in $src
-      $why = Export-InDesign $src $dir $job.name $in
+      $why = Invoke-Handoff $job.id $src $job.name $in
       if ($why) { Send-Result $job.id 'error' $why @{}; Write-Log "job $($job.id) indesign: $why"; return }
     } elseif ($tool -and $job.tool -eq 'topdf') {
       # F-1505: the file is EPS or PostScript: Ghostscript makes the PDF, which is then checked like any PDF.
@@ -380,10 +637,58 @@ function Invoke-Job($job) {
   }
 }
 
+# The InDesign exporter: no portal, no secret. Every few seconds it touches work\alive.txt and takes the next job the
+# PitStop helper left in in\<id> (input.src + job.json), and writes out\<id>\output.pdf and then result.json.
+if ($InDesign) {
+  Write-Log "InDesign exporter started, hand-off $handoff"
+  do {
+    try {
+      Set-Content -Path (Join-Path $work 'alive.txt') -Value ((Get-Date).ToUniversalTime().ToString('u'))
+      # A result the PitStop helper has taken (its in\<id> is gone) is the exporter's to remove.
+      Get-ChildItem -LiteralPath (Join-Path $handoff 'out') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "in\$($_.Name)")) -and ((Get-Date) - $_.CreationTime).TotalSeconds -gt 30 } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+      # The exporter may only read in\<id> (the PitStop helper removes it), so it copies the job into work\<id>. A job with
+      # an out\<id> is already done.
+      $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "out\$($_.Name)")) } | Sort-Object LastWriteTime | Select-Object -First 1
+      if ($next) {
+        $key = $next.Name
+        $dir = Join-Path $work $key
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $next.FullName 'input.src'), (Join-Path $next.FullName 'job.json') -Destination $dir
+        $outDir = Join-Path $handoff "out\$key"
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+        $why = ''
+        try {
+          $jobName = [string](Get-Content -Raw (Join-Path $dir 'job.json') | ConvertFrom-Json).name
+          $pdf = Join-Path $dir 'output.pdf'
+          $why = Export-InDesign (Join-Path $dir 'input.src') $dir $jobName $pdf
+          if (-not $why) { Copy-Item -Force $pdf (Join-Path $outDir 'output.pdf') }
+        } catch { $why = "We couldn't make the PDF from your InDesign file. Prepress will take a look."; Write-Log "job $key error: $($_.Exception.Message)" }
+        @{ why = $why } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $outDir 'result.json')
+        Write-Log "job $key $(if ($why) { "indesign: $why" } else { 'PDF made' })"
+        if (-not $cfg.keepWork) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+        continue
+      }
+    } catch { Write-Log "exporter error: $($_.Exception.Message)" }
+    if (-not $Once) { Start-Sleep -Seconds 5 }
+  } while (-not $Once)
+  return
+}
+
 Write-Log "helper started, portal $portal"
 do {
+  try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
+  # InDesign jobs first, on their own lane, while the exporter is alive.
+  if ($inddClient -and $script:exporterOk -and (Test-ExporterAlive)) {
+    try {
+      $ir = $inddClient.GetAsync("$portal/api/pitstop/next?only=indd").Result
+      if ([int]$ir.StatusCode -eq 200) { Invoke-Job ($ir.Content.ReadAsStringAsync().Result | ConvertFrom-Json); continue }
+    } catch { Write-Log "indesign poll error: $($_.Exception.Message)" }
+  }
   try {
-    $r = $client.GetAsync("$portal/api/pitstop/next$(if ($InDesign) { '?only=indd' })").Result
+    $r = $client.GetAsync("$portal/api/pitstop/next").Result
     if ([int]$r.StatusCode -eq 200) {
       $job = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json
       Invoke-Job $job

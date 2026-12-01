@@ -69,9 +69,32 @@ The portal offers a tool only after the helper reports it. The lists are PitStop
 A raw InDesign file with no PDF is made into PDF/X-4 by desktop InDesign on switch03 (Drummond allocates a dedicated
 Creative Cloud license to each server). InDesign can't run as SYSTEM, so the same script runs a second time with
 `-InDesign` in the signed-in session, as the scheduled task "Drummond InDesign export" (at logon, that user, only when
-signed in). It takes only InDesign jobs, opens the InDesign file from the package (links and fonts from its Links and
-Document fonts folders), stops with a message when any link or font is missing, exports with the preset in
-`"indesignPreset"` (default `[PDF/X-4:2008]`), then checks the PDF with the PitStop profile. Its log is `indesign.log`.
+signed in). That task isn't elevated, so it can't read the helper's folder, and it never gets the portal secret.
+
+The exporter's account is set in `config.json` as `"indesignUser"` (installer `-InDesignUser`); only SYSTEM and
+Administrators can change it. When the task runs as any other account, or the setting is missing, the exporter is off
+and the helper logs why.
+
+The PitStop helper (SYSTEM) takes the InDesign jobs from the portal itself, on a second lane named "indesign" that it
+opens only while the exporter is alive, and hands each one over through `C:\ProgramData\DrummondInDesignExport`:
+
+| Path | The exporter's user may | Contents |
+|---|---|---|
+| root, `settings.json`, `PitStopHelper.ps1` | read | The exporter's settings and its copy of the script; the task runs this copy |
+| `stage\<id>` | read | The PitStop helper builds each job here, then moves it into `in` in one step |
+| `in\<id>` | read | `input.src` (the package or .indd) and `job.json`; the exporter copies them to `work\<id>` |
+| `out\<id>` | add and change what it adds | `output.pdf`, then `result.json` (`why` is empty, or a sentence for the customer) |
+| `work\` | add and change what it adds | The exporter's work folders, `indesign.log` and `alive.txt` (touched every 5 seconds) |
+
+SYSTEM owns the folder and each part has its own protected permission list: SYSTEM and Administrators full, the
+exporter's user as in the table. The user can only read `in`. It can't delete or replace `out` or `work`, and each holds a
+`.keep` file it can't remove, so neither can be emptied and turned into a junction. The PitStop helper checks the whole folder on every
+poll; one that isn't exactly as it set it up (someone made it first, a list changed, a `.keep` is gone) is moved aside
+and never used, and a new one is made with its permissions in the same call. SYSTEM writes and removes only its own
+`stage\<id>` and `in\<id>`, never `out\<id>` (the exporter removes that once `in\<id>` is gone), and reads the exporter's
+`result.json` and `output.pdf` through one handle that never follows a junction, symlink or hard link. The exporter opens the InDesign file from the package (links and fonts from its Links and Document fonts
+folders), stops with a message when any link or font is missing and exports with the preset in `"indesignPreset"`
+(default `[PDF/X-4:2008]`); the PitStop helper then checks the PDF with the PitStop profile like any other file.
 
 The task runs at the normal (not elevated) level, so it can use the InDesign someone has open (D327 b). It opens the
 customer's document without a window, never touches other open documents, puts back the settings it changes, closes
