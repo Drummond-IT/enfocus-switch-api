@@ -82,11 +82,13 @@ opens only while the exporter is alive, and hands each one over through `C:\Prog
 | `out\<id>` | add and change what it adds | `output.pdf`, then `result.json` (`why` is empty, or a sentence for the customer) |
 | `work\` | add and change what it adds | The exporter's work folders, `indesign.log` and `alive.txt` (touched every 5 seconds) |
 
-SYSTEM and Administrators own the folder and have full control. The exporter's user can't delete or replace `in`,
-`out` or `work`, and each holds a `.keep` file it can't remove, so none can be emptied and turned into a junction. A
-hand-off folder that someone else made first is moved aside, never used. Before each read, move or removal, the PitStop
-helper checks every part of the path for junctions and symlinks, and it removes folders with `rd`, which never enters
-one. The exporter opens the InDesign file from the package (links and fonts from its Links and Document fonts
+SYSTEM owns the folder and each part has its own protected permission list: SYSTEM and Administrators full, the
+exporter's user as in the table. The user can't delete or replace `in`, `out` or `work`, and each holds a `.keep` file
+it can't remove, so none can be emptied and turned into a junction. The PitStop helper checks the whole folder on every
+poll; one that isn't exactly as it set it up (someone made it first, a list changed, a `.keep` is gone) is moved aside
+and never used, and a new one is made with its permissions in the same call. SYSTEM writes and removes only its own
+`stage\<id>` and `in\<id>`, never `out\<id>` (the exporter removes that once `in\<id>` is gone), and checks every part of
+a path for junctions and symlinks before it reads or moves anything there. The exporter opens the InDesign file from the package (links and fonts from its Links and Document fonts
 folders), stops with a message when any link or font is missing and exports with the preset in `"indesignPreset"`
 (default `[PDF/X-4:2008]`); the PitStop helper then checks the PDF with the PitStop profile like any other file.
 

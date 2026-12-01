@@ -104,43 +104,14 @@ if ($SelfUpdate) {
 
 function Esc([string]$s) { [Security.SecurityElement]::Escape($s) }
 
-# Sets up the hand-off folder for the InDesign exporter task. SYSTEM and Administrators have full control and own it.
-# The task's own user may read it, add items to in, out and work and change what it adds there, but can't delete or
-# replace those three folders (no delete right on them, none on the root) and can't empty them: each holds a .keep
-# file it can't remove, so none can be turned into a junction. It gets nothing in the helper's folder, and the portal
-# secret never goes here. Writes the exporter's settings and a copy of this script, and points the task at that copy.
+# Keeps the InDesign exporter task's hand-off folder set up (Sync-Handoff), writes the exporter's settings and a copy
+# of this script there, and points the task at that copy. The portal secret never goes there.
 function Sync-Exporter {
   $t = Get-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue
   if (-not $t) { return }
   $user = [string]$t.Principal.UserId
   if (-not $user -or $user -match '^(SYSTEM|NT AUTHORITY)') { return }
-  if ($script:handoffAcl -ne $user) {
-    # A folder someone else made first (or a link) is moved aside, never used.
-    if (Test-Path -LiteralPath $handoff) {
-      $own = (Get-Acl -LiteralPath $handoff).GetOwner([Security.Principal.SecurityIdentifier]).Value
-      if (-not (Test-Plain $handoff) -or $own -notin 'S-1-5-18', 'S-1-5-32-544') {
-        $aside = "$handoff.untrusted-$((Get-Date).ToString('yyyyMMddHHmmss'))"
-        [IO.Directory]::Move($handoff, $aside)
-        Write-Log "InDesign hand-off folder was not ours (owner $own); moved aside to $aside"
-      }
-    }
-    New-Item -ItemType Directory -Force -Path $handoff | Out-Null
-    icacls $handoff /setowner '*S-1-5-18' | Out-Null
-    icacls $handoff /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${user}:(OI)(CI)RX" | Out-Null
-    foreach ($n in 'in', 'out', 'work', 'stage') {
-      $d = Join-Path $handoff $n
-      New-Item -ItemType Directory -Force -Path $d | Out-Null
-      if (-not (Test-PlainPath $d)) { throw "the hand-off folder $n is a link" }
-      if ($n -ne 'stage') {
-        icacls $d /grant:r "${user}:(RX,WD,AD)" "${user}:(OI)(CI)(IO)M" | Out-Null
-        $keep = Join-Path $d '.keep'
-        if (-not (Test-Path -LiteralPath $keep)) { Set-Content -LiteralPath $keep -Value 'Keeps this folder from being emptied (F-1571).' }
-        icacls $keep /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${user}:R" | Out-Null
-      }
-    }
-    $script:handoffAcl = $user
-    Write-Log "InDesign hand-off folder ready for $user"
-  }
+  if (-not (Sync-Handoff $user)) { return }
   $set = [ordered]@{ indesignProgId = $cfg.indesignProgId; indesignPreset = $cfg.indesignPreset } | ConvertTo-Json -Compress
   $setPath = Join-Path $handoff 'settings.json'
   if (-not (Test-Path $setPath) -or (Get-Content -Raw $setPath).Trim() -ne $set) { Set-Content -Encoding UTF8 -Path $setPath -Value $set }
@@ -159,6 +130,73 @@ function Sync-Exporter {
     $restart = $true
   }
   if ($restart -and $t.State -ne 'Disabled') { Stop-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue }
+}
+
+# The hand-off folder's permissions, each a fresh, protected list (nothing inherited from ProgramData), owned by SYSTEM:
+#   root, stage and each job in in\<id>: SYSTEM and Administrators full, the exporter's user read
+#   in, out, work ("box"): the same, plus the user may add items to the folder and change what it adds, but can't
+#     delete or replace the folder itself; each box holds a .keep file the user can only read, so none can be emptied
+#     and turned into a junction
+$sidSystem = New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'
+$sidAdmins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+function New-HandoffAcl([Security.Principal.SecurityIdentifier]$u, [string]$kind) {
+  $R = [Security.AccessControl.FileSystemRights]
+  $none = [Security.AccessControl.PropagationFlags]::None
+  $allow = [Security.AccessControl.AccessControlType]::Allow
+  if ($kind -eq 'keep') { $s = New-Object Security.AccessControl.FileSecurity; $inh = [Security.AccessControl.InheritanceFlags]::None }
+  else { $s = New-Object Security.AccessControl.DirectorySecurity; $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }
+  $s.SetAccessRuleProtection($true, $false)
+  $s.SetOwner($sidSystem)
+  foreach ($id in $sidSystem, $sidAdmins) { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $id, $R::FullControl, $inh, $none, $allow)) }
+  if ($kind -eq 'keep') { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Read, $inh, $none, $allow)) }
+  elseif ($kind -eq 'box') {
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, ($R::ReadAndExecute -bor $R::CreateFiles -bor $R::CreateDirectories), [Security.AccessControl.InheritanceFlags]::None, $none, $allow))
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Modify, $inh, [Security.AccessControl.PropagationFlags]::InheritOnly, $allow))
+  } else { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::ReadAndExecute, $inh, $none, $allow)) }
+  $s
+}
+# True when $p is a plain file or folder that SYSTEM or Administrators own, with a protected list naming no one but
+# SYSTEM, Administrators and the exporter's user.
+function Test-HandoffAcl([string]$p, [Security.Principal.SecurityIdentifier]$u) {
+  if (-not (Test-Path -LiteralPath $p) -or -not (Test-Plain $p)) { return $false }
+  $a = Get-Acl -LiteralPath $p
+  if (-not $a.AreAccessRulesProtected) { return $false }
+  if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $sidSystem.Value, $sidAdmins.Value) { return $false }
+  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($r.IdentityReference.Value -notin $sidSystem.Value, $sidAdmins.Value, $u.Value) { return $false }
+  }
+  return $true
+}
+# Checked on every poll. A hand-off folder that isn't exactly as set up here (someone else made it first, a list was
+# changed, a .keep is gone) is moved aside and never used, and a new one is made next time. A new folder is made with
+# its permissions in the same call, so no one can get in between.
+function Sync-Handoff([string]$user) {
+  $u = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier])
+  $boxes = 'in', 'out', 'work'
+  if (Test-Path -LiteralPath $handoff) {
+    $ok = Test-HandoffAcl $handoff $u
+    foreach ($n in @($boxes) + 'stage') { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff $n) $u) }
+    foreach ($n in $boxes) { $ok = $ok -and (Test-HandoffAcl (Join-Path $handoff "$n\.keep") $u) }
+    if ($ok) { return $true }
+    $aside = "$handoff.untrusted-$((Get-Date).ToString('yyyyMMddHHmmss'))"
+    [IO.Directory]::Move($handoff, $aside)
+    Write-Log "InDesign hand-off folder was not as set up; moved aside to $aside"
+    return $false
+  }
+  [void][IO.Directory]::CreateDirectory($handoff, (New-HandoffAcl $u 'root'))
+  if (-not (Test-HandoffAcl $handoff $u)) { throw 'the new hand-off folder is not ours' }
+  [void][IO.Directory]::CreateDirectory((Join-Path $handoff 'stage'), (New-HandoffAcl $u 'root'))
+  foreach ($n in $boxes) {
+    $d = Join-Path $handoff $n
+    # Made read-only for the user first, given its .keep, and only then opened for adding.
+    [void][IO.Directory]::CreateDirectory($d, (New-HandoffAcl $u 'root'))
+    $keep = Join-Path $d '.keep'
+    [IO.File]::WriteAllText($keep, 'Keeps this folder from being emptied (F-1571).')
+    Set-Acl -LiteralPath $keep -AclObject (New-HandoffAcl $u 'keep')
+    Set-Acl -LiteralPath $d -AclObject (New-HandoffAcl $u 'box')
+  }
+  Write-Log "InDesign hand-off folder ready for $user"
+  return $true
 }
 
 # True while the exporter is running: it touches work\alive.txt every few seconds.
@@ -186,7 +224,8 @@ function Test-PlainPath([string]$p) {
   }
   return $true
 }
-# rd removes a junction itself without entering it; the parents are checked first.
+# Only for SYSTEM's own trees (stage\<id>, in\<id>), where the user can only read. rd removes a junction itself
+# without entering it, and the parents are checked first.
 function Remove-HandoffDir([string]$p) {
   if (-not (Test-Path -LiteralPath $p)) { return }
   if (-not (Test-PlainPath (Split-Path $p))) { Write-Log "not removing $p: a link on the way"; return }
@@ -195,16 +234,27 @@ function Remove-HandoffDir([string]$p) {
 
 # The PitStop helper's side of an InDesign job: put the file in in\<id>, wait for out\<id>\result.json from the
 # exporter (15 minutes at most), and copy the PDF it made to $pdfOut. Returns '' or a sentence for the customer.
+# SYSTEM never deletes or writes in out\<id>, which the exporter's user owns: the exporter removes it once in\<id> is gone.
 function Invoke-Handoff($id, $src, $name, $pdfOut) {
   $key = $id -replace '[^\w.-]', '_'
   $inDir = Join-Path $handoff "in\$key"
   $outDir = Join-Path $handoff "out\$key"
-  Remove-HandoffDir $inDir; Remove-HandoffDir $outDir
-  # The job is built in stage, where the exporter's user can only read, then moved into in in one step. A folder the
-  # user put at in\<id> first makes the move fail instead of being written through.
   $stage = Join-Path $handoff "stage\$key"
+  $user = [string](Get-ScheduledTask -TaskName 'Drummond InDesign export').Principal.UserId
+  $u = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier])
+  Remove-HandoffDir $inDir
+  # A result left from an earlier try of the same file: the exporter clears it within a few seconds.
+  $wait = (Get-Date).AddMinutes(1)
+  while (Test-Path -LiteralPath $outDir) {
+    if ((Get-Date) -gt $wait) { return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
+    Start-Sleep -Seconds 3
+  }
+  # The job is built in stage, where only SYSTEM and Administrators write, with its own protected permissions (the
+  # user may read), then moved into in in one step. Anything already at in\<id> makes the move fail.
   Remove-HandoffDir $stage
-  New-Item -ItemType Directory -Path $stage | Out-Null
+  if (-not (Test-PlainPath (Join-Path $handoff 'stage'))) { throw 'the stage folder is a link' }
+  [void][IO.Directory]::CreateDirectory($stage, (New-HandoffAcl $u 'root'))
+  if (-not (Test-HandoffAcl $stage $u)) { Remove-HandoffDir $stage; throw 'the stage folder for this job is not ours' }
   Copy-Item -Force $src (Join-Path $stage 'input.src')
   @{ name = [string]$name } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $stage 'job.json')
   if (-not (Test-PlainPath (Join-Path $handoff 'in'))) { Remove-HandoffDir $stage; throw 'the in folder is a link' }
@@ -225,7 +275,7 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
     if (-not (Test-PlainPath $pdf)) { return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
     Copy-Item -Force $pdf $pdfOut
     return ''
-  } finally { Remove-HandoffDir $inDir; Remove-HandoffDir $outDir }
+  } finally { Remove-HandoffDir $inDir }   # SYSTEM's own tree; the exporter then removes out\<id>
 }
 
 # Opens a customer zip into $dest, entry by entry. Every entry must land under $dest: no absolute paths, drive
@@ -530,6 +580,10 @@ if ($InDesign) {
   do {
     try {
       Set-Content -Path (Join-Path $work 'alive.txt') -Value ((Get-Date).ToUniversalTime().ToString('u'))
+      # A result the PitStop helper has taken (its in\<id> is gone) is the exporter's to remove.
+      Get-ChildItem -LiteralPath (Join-Path $handoff 'out') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "in\$($_.Name)")) -and ((Get-Date) - $_.CreationTime).TotalSeconds -gt 30 } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
       # The exporter may only read in\<id> (the PitStop helper removes it), so it copies the job into work\<id>. A job with
       # an out\<id> is already done.
       $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "out\$($_.Name)")) } | Sort-Object LastWriteTime | Select-Object -First 1
