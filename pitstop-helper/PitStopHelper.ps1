@@ -19,9 +19,12 @@
 #   fetches this script from the portal (GET /api/pitstop/helper-script, same secret), keeps the old copy as
 #   PitStopHelper.ps1.before-update and restarts the task. Undo: copy that file back and restart the task.
 # Config: C:\ProgramData\DrummondPitStopHelper\config.json (written by Install-PitStopHelper.ps1).
-# InDesign: with -InDesign the script runs as the InDesign exporter (D320 c, F-1504): in a signed-in session (desktop
-#   InDesign can't run as SYSTEM), it takes only "indd" jobs (GET next?only=indd), opens the InDesign file from the
-#   package with desktop InDesign, exports PDF/X-4 (config "indesignPreset", default [PDF/X-4:2008]) and checks it.
+# InDesign: with -InDesign the script runs as the InDesign exporter (D320 c, F-1504) in a signed-in session (desktop
+#   InDesign can't run as SYSTEM). It never reads config.json or the secret and never calls the portal: the PitStop
+#   helper (SYSTEM) takes the "indd" jobs (GET next?only=indd, only while the exporter is alive) and hands each to it
+#   through C:\ProgramData\DrummondInDesignExport (in\<id>, out\<id>). The exporter opens the InDesign file from the
+#   package with desktop InDesign and exports PDF/X-4 (config "indesignPreset", default [PDF/X-4:2008]); the PitStop
+#   helper then checks the PDF like any other. The exporter's user may write only in that folder, never in the helper's.
 
 param(
   [string]$ConfigPath = "$env:ProgramData\DrummondPitStopHelper\config.json",
@@ -34,10 +37,21 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Net.Http
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$cfg = Get-Content -Raw $ConfigPath | ConvertFrom-Json
-$root = Split-Path $ConfigPath
-$work = Join-Path $root $(if ($InDesign) { 'work-indesign' } else { 'work' })
-$log = Join-Path $root $(if ($InDesign) { 'indesign.log' } else { 'helper.log' })
+# The hand-off folder between the PitStop helper (SYSTEM) and the InDesign exporter (the signed-in user).
+$handoff = Join-Path $env:ProgramData 'DrummondInDesignExport'
+if ($InDesign) {
+  # The exporter can't read the helper's folder (SYSTEM and Administrators only, and its task isn't elevated), so it
+  # takes its settings from settings.json, which the PitStop helper writes into the hand-off folder.
+  $cfg = Get-Content -Raw (Join-Path $handoff 'settings.json') | ConvertFrom-Json
+  $root = $handoff
+  $work = Join-Path $handoff 'work'
+  $log = Join-Path $work 'indesign.log'
+} else {
+  $cfg = Get-Content -Raw $ConfigPath | ConvertFrom-Json
+  $root = Split-Path $ConfigPath
+  $work = Join-Path $root 'work'
+  $log = Join-Path $root 'helper.log'
+}
 $inddProgId = if ($cfg.indesignProgId) { $cfg.indesignProgId } else { 'InDesign.Application' }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -54,20 +68,25 @@ function Get-Secret {
   [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($enc, $null, 'LocalMachine'))
 }
 
-$client = New-Object System.Net.Http.HttpClient
-$client.Timeout = [TimeSpan]::FromMinutes(10)
-$client.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', (Get-Secret))
-$client.DefaultRequestHeaders.UserAgent.ParseAdd('DrummondPitStopHelper/2')
-# The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
-$toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
-# F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
-if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf' }
-# The InDesign exporter offers only "indd", and only when desktop InDesign is installed.
-if ($InDesign) { $toolNames = @(if ([type]::GetTypeFromProgID($inddProgId)) { 'indd' }) }
-$client.DefaultRequestHeaders.Add('X-Helper-Name', $(if ($InDesign) { 'indesign' } else { 'pitstop' }))
-$toolNames = $toolNames -join ','
-if ($toolNames) { $client.DefaultRequestHeaders.Add('X-Helper-Tools', $toolNames) }
-$portal = $cfg.portalUrl.TrimEnd('/')
+function New-PortalClient([string]$name, [string]$tools) {
+  $c = New-Object System.Net.Http.HttpClient
+  $c.Timeout = [TimeSpan]::FromMinutes(10)
+  $c.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', (Get-Secret))
+  $c.DefaultRequestHeaders.UserAgent.ParseAdd('DrummondPitStopHelper/2')
+  $c.DefaultRequestHeaders.Add('X-Helper-Name', $name)
+  if ($tools) { $c.DefaultRequestHeaders.Add('X-Helper-Tools', $tools) }
+  $c
+}
+if (-not $InDesign) {
+  # The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
+  $toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
+  # F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
+  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf' }
+  $client = New-PortalClient 'pitstop' ($toolNames -join ',')
+  # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
+  $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
+  $portal = $cfg.portalUrl.TrimEnd('/')
+}
 
 if ($SelfUpdate) {
   $new = $client.GetStringAsync("$portal/api/pitstop/helper-script").Result
@@ -84,6 +103,88 @@ if ($SelfUpdate) {
 }
 
 function Esc([string]$s) { [Security.SecurityElement]::Escape($s) }
+
+# Sets up the hand-off folder for the InDesign exporter task: SYSTEM and Administrators full; the task's own user may
+# read it and change files only in its in, out and work folders (and nowhere in the helper's folder). Writes the
+# exporter's settings and a copy of this script, and points the task at that copy. The portal secret never goes there.
+function Sync-Exporter {
+  $t = Get-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue
+  if (-not $t) { return }
+  $user = [string]$t.Principal.UserId
+  if (-not $user -or $user -match '^(SYSTEM|NT AUTHORITY)') { return }
+  $subs = @('in', 'out', 'work' | ForEach-Object { Join-Path $handoff $_ })
+  foreach ($d in @($handoff) + $subs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+  if ($script:handoffAcl -ne $user) {
+    icacls $handoff /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' "${user}:(OI)(CI)RX" | Out-Null
+    foreach ($d in $subs) { icacls $d /grant:r "${user}:(OI)(CI)M" | Out-Null }
+    $script:handoffAcl = $user
+    Write-Log "InDesign hand-off folder ready for $user"
+  }
+  $set = [ordered]@{ indesignProgId = $cfg.indesignProgId; indesignPreset = $cfg.indesignPreset } | ConvertTo-Json -Compress
+  $setPath = Join-Path $handoff 'settings.json'
+  if (-not (Test-Path $setPath) -or (Get-Content -Raw $setPath).Trim() -ne $set) { Set-Content -Encoding UTF8 -Path $setPath -Value $set }
+  $copy = Join-Path $handoff 'PitStopHelper.ps1'
+  $restart = $false
+  if (-not (Test-Path $copy) -or (Get-FileHash $copy -Algorithm SHA256).Hash -ne (Get-FileHash $PSCommandPath -Algorithm SHA256).Hash) {
+    Copy-Item -Force $PSCommandPath $copy
+    Write-Log 'InDesign exporter script copied to the hand-off folder'
+    $restart = $true
+  }
+  $a = @($t.Actions)[0]
+  if ($a -and [string]$a.Arguments -notlike "*$copy*") {
+    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$copy`" -InDesign"
+    Set-ScheduledTask -TaskName 'Drummond InDesign export' -Action $act | Out-Null
+    Write-Log 'InDesign exporter task now runs the hand-off copy'
+    $restart = $true
+  }
+  if ($restart -and $t.State -ne 'Disabled') { Stop-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue }
+}
+
+# True while the exporter is running: it touches work\alive.txt every few seconds.
+function Test-ExporterAlive {
+  $f = Join-Path $handoff 'work\alive.txt'
+  (Test-Path $f) -and ((Get-Date) - (Get-Item $f).LastWriteTime).TotalMinutes -lt 3
+}
+
+# The exporter's user can write in in, out and work, so SYSTEM never follows a link it may have planted there: a path
+# that is a junction or symlink is refused, and folders are removed with rd, which removes a junction without entering.
+function Test-Plain([string]$p) {
+  $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+  (-not $i) -or -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+function Remove-HandoffDir([string]$p) { if (Test-Path -LiteralPath $p) { cmd /c rd /s /q "`"$p`"" 2>$null | Out-Null } }
+
+# The PitStop helper's side of an InDesign job: put the file in in\<id>, wait for out\<id>\result.json from the
+# exporter (15 minutes at most), and copy the PDF it made to $pdfOut. Returns '' or a sentence for the customer.
+function Invoke-Handoff($id, $src, $name, $pdfOut) {
+  $key = $id -replace '[^\w.-]', '_'
+  $inDir = Join-Path $handoff "in\$key"
+  $outDir = Join-Path $handoff "out\$key"
+  Remove-HandoffDir $inDir; Remove-HandoffDir $outDir
+  $stage = Join-Path $handoff "in\.$key"
+  Remove-HandoffDir $stage
+  New-Item -ItemType Directory -Path $stage | Out-Null
+  if (-not ((Test-Plain (Join-Path $handoff 'in')) -and (Test-Plain $stage))) { throw 'the in folder is a link' }
+  Copy-Item -Force $src (Join-Path $stage 'input.src')
+  @{ name = [string]$name } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $stage 'job.json')
+  Rename-Item $stage $key   # the exporter sees the job only once both files are in place
+  try {
+    $until = (Get-Date).AddMinutes(15)
+    $res = Join-Path $outDir 'result.json'
+    while (-not (Test-Path $res)) {
+      if ((Get-Date) -gt $until) { return "We couldn't make the PDF from your InDesign file in time. Prepress will take a look." }
+      Start-Sleep -Seconds 3
+    }
+    Start-Sleep -Milliseconds 500
+    $pdf = Join-Path $outDir 'output.pdf'
+    if (-not ((Test-Plain $outDir) -and (Test-Plain $res) -and (Test-Plain $pdf))) { Write-Log "job $id hand-off refused: a link in the out folder"; return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
+    $why = [string](Get-Content -Raw $res | ConvertFrom-Json).why
+    if ($why) { return $why.Substring(0, [Math]::Min(500, $why.Length)) }
+    if (-not (Test-Path $pdf)) { return "We couldn't make the PDF from your InDesign file." }
+    Copy-Item -Force $pdf $pdfOut
+    return ''
+  } finally { Remove-HandoffDir $inDir; Remove-HandoffDir $outDir }
+}
 
 # Opens a customer zip into $dest, entry by entry. Every entry must land under $dest: no absolute paths, drive
 # letters, colons or '..' parts. Caps the entry count and the bytes written, counted as they are written.
@@ -330,7 +431,7 @@ function Invoke-Job($job) {
     if ($tool -and $job.tool -eq 'indd') {
       $src = Join-Path $dir 'input.src'
       Move-Item -Force $in $src
-      $why = Export-InDesign $src $dir $job.name $in
+      $why = Invoke-Handoff $job.id $src $job.name $in
       if ($why) { Send-Result $job.id 'error' $why @{}; Write-Log "job $($job.id) indesign: $why"; return }
     } elseif ($tool -and $job.tool -eq 'topdf') {
       # F-1505: the file is EPS or PostScript: Ghostscript makes the PDF, which is then checked like any PDF.
@@ -380,10 +481,51 @@ function Invoke-Job($job) {
   }
 }
 
+# The InDesign exporter: no portal, no secret. Every few seconds it touches work\alive.txt and takes the next job the
+# PitStop helper left in in\<id> (input.src + job.json), and writes out\<id>\output.pdf and then result.json.
+if ($InDesign) {
+  Write-Log "InDesign exporter started, hand-off $handoff"
+  do {
+    try {
+      Set-Content -Path (Join-Path $work 'alive.txt') -Value ((Get-Date).ToUniversalTime().ToString('u'))
+      $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.*' } | Sort-Object LastWriteTime | Select-Object -First 1
+      if ($next) {
+        $key = $next.Name
+        $dir = Join-Path $work $key
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $next.FullName $dir
+        $outDir = Join-Path $handoff "out\$key"
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+        $why = ''
+        try {
+          $jobName = [string](Get-Content -Raw (Join-Path $dir 'job.json') | ConvertFrom-Json).name
+          $pdf = Join-Path $dir 'output.pdf'
+          $why = Export-InDesign (Join-Path $dir 'input.src') $dir $jobName $pdf
+          if (-not $why) { Copy-Item -Force $pdf (Join-Path $outDir 'output.pdf') }
+        } catch { $why = "We couldn't make the PDF from your InDesign file. Prepress will take a look."; Write-Log "job $key error: $($_.Exception.Message)" }
+        @{ why = $why } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $outDir 'result.json')
+        Write-Log "job $key $(if ($why) { "indesign: $why" } else { 'PDF made' })"
+        if (-not $cfg.keepWork) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+        continue
+      }
+    } catch { Write-Log "exporter error: $($_.Exception.Message)" }
+    if (-not $Once) { Start-Sleep -Seconds 5 }
+  } while (-not $Once)
+  return
+}
+
 Write-Log "helper started, portal $portal"
 do {
+  try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
+  # InDesign jobs first, on their own lane, while the exporter is alive.
+  if ($inddClient -and (Test-ExporterAlive)) {
+    try {
+      $ir = $inddClient.GetAsync("$portal/api/pitstop/next?only=indd").Result
+      if ([int]$ir.StatusCode -eq 200) { Invoke-Job ($ir.Content.ReadAsStringAsync().Result | ConvertFrom-Json); continue }
+    } catch { Write-Log "indesign poll error: $($_.Exception.Message)" }
+  }
   try {
-    $r = $client.GetAsync("$portal/api/pitstop/next$(if ($InDesign) { '?only=indd' })").Result
+    $r = $client.GetAsync("$portal/api/pitstop/next").Result
     if ([int]$r.StatusCode -eq 200) {
       $job = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json
       Invoke-Job $job

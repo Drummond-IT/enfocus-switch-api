@@ -69,9 +69,23 @@ The portal offers a tool only after the helper reports it. The lists are PitStop
 A raw InDesign file with no PDF is made into PDF/X-4 by desktop InDesign on switch03 (Drummond allocates a dedicated
 Creative Cloud license to each server). InDesign can't run as SYSTEM, so the same script runs a second time with
 `-InDesign` in the signed-in session, as the scheduled task "Drummond InDesign export" (at logon, that user, only when
-signed in). It takes only InDesign jobs, opens the InDesign file from the package (links and fonts from its Links and
-Document fonts folders), stops with a message when any link or font is missing, exports with the preset in
-`"indesignPreset"` (default `[PDF/X-4:2008]`), then checks the PDF with the PitStop profile. Its log is `indesign.log`.
+signed in). That task isn't elevated, so it can't read the helper's folder, and it never gets the portal secret.
+
+The PitStop helper (SYSTEM) takes the InDesign jobs from the portal itself, on a second lane named "indesign" that it
+opens only while the exporter is alive, and hands each one over through `C:\ProgramData\DrummondInDesignExport`:
+
+| Path | Who may write | Contents |
+|---|---|---|
+| `settings.json`, `PitStopHelper.ps1` | SYSTEM, Administrators | The exporter's settings and its copy of the script; the task runs this copy |
+| `in\<id>` | the exporter's user too | `input.src` (the package or .indd) and `job.json` |
+| `out\<id>` | the exporter's user too | `output.pdf`, then `result.json` (`why` is empty, or a sentence for the customer) |
+| `work\` | the exporter's user too | The exporter's work folders, `indesign.log` and `alive.txt` (touched every 5 seconds) |
+
+The PitStop helper sets the folder and its permissions up, keeps the settings and the script copy current and points
+the task at the copy. It never follows a junction or symlink it finds in `in`, `out` or `work`. The exporter opens the
+InDesign file from the package (links and fonts from its Links and Document fonts folders), stops with a message when
+any link or font is missing and exports with the preset in `"indesignPreset"` (default `[PDF/X-4:2008]`); the PitStop
+helper then checks the PDF with the PitStop profile like any other file.
 
 The task runs at the normal (not elevated) level, so it can use the InDesign someone has open (D327 b). It opens the
 customer's document without a window, never touches other open documents, puts back the settings it changes, closes
