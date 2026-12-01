@@ -158,6 +158,9 @@ function New-HandoffAcl([Security.Principal.SecurityIdentifier]$u, [string]$kind
   $R = [Security.AccessControl.FileSystemRights]
   $none = [Security.AccessControl.PropagationFlags]::None
   $allow = [Security.AccessControl.AccessControlType]::Allow
+  # Enum values go in variables: as a bare New-Object argument, [Type]::Value is read as text and fails.
+  $inhNone = [Security.AccessControl.InheritanceFlags]::None
+  $inheritOnly = [Security.AccessControl.PropagationFlags]::InheritOnly
   if ($kind -eq 'keep') { $s = New-Object Security.AccessControl.FileSecurity; $inh = [Security.AccessControl.InheritanceFlags]::None }
   else { $s = New-Object Security.AccessControl.DirectorySecurity; $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }
   $s.SetAccessRuleProtection($true, $false)
@@ -165,8 +168,8 @@ function New-HandoffAcl([Security.Principal.SecurityIdentifier]$u, [string]$kind
   foreach ($id in $sidSystem, $sidAdmins) { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $id, $R::FullControl, $inh, $none, $allow)) }
   if ($kind -eq 'keep') { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Read, $inh, $none, $allow)) }
   elseif ($kind -eq 'box') {
-    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, ($R::ReadAndExecute -bor $R::CreateFiles -bor $R::CreateDirectories), [Security.AccessControl.InheritanceFlags]::None, $none, $allow))
-    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Modify, $inh, [Security.AccessControl.PropagationFlags]::InheritOnly, $allow))
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, ($R::ReadAndExecute -bor $R::CreateFiles -bor $R::CreateDirectories), $inhNone, $none, $allow))
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::Modify, $inh, $inheritOnly, $allow))
   } else { $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $u, $R::ReadAndExecute, $inh, $none, $allow)) }
   $s
 }
