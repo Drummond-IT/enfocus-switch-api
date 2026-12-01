@@ -71,6 +71,10 @@ Creative Cloud license to each server). InDesign can't run as SYSTEM, so the sam
 `-InDesign` in the signed-in session, as the scheduled task "Drummond InDesign export" (at logon, that user, only when
 signed in). That task isn't elevated, so it can't read the helper's folder, and it never gets the portal secret.
 
+The exporter's account is set in `config.json` as `"indesignUser"` (installer `-InDesignUser`); only SYSTEM and
+Administrators can change it. When the task runs as any other account, or the setting is missing, the exporter is off
+and the helper logs why.
+
 The PitStop helper (SYSTEM) takes the InDesign jobs from the portal itself, on a second lane named "indesign" that it
 opens only while the exporter is alive, and hands each one over through `C:\ProgramData\DrummondInDesignExport`:
 

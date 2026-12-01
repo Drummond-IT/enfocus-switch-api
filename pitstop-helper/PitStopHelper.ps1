@@ -105,13 +105,27 @@ if ($SelfUpdate) {
 function Esc([string]$s) { [Security.SecurityElement]::Escape($s) }
 
 # Keeps the InDesign exporter task's hand-off folder set up (Sync-Handoff), writes the exporter's settings and a copy
-# of this script there, and points the task at that copy. The portal secret never goes there.
+# of this script there, and points the task at that copy. The portal secret never goes there. The exporter's account
+# comes only from config.json ("indesignUser", which only SYSTEM and Administrators can write): a task that runs as
+# anyone else gets no hand-off, and InDesign jobs aren't taken.
+$script:exporterOk = $false
+function Get-IndesignSid {
+  if (-not $cfg.indesignUser) { return $null }
+  (New-Object Security.Principal.NTAccount ([string]$cfg.indesignUser)).Translate([Security.Principal.SecurityIdentifier])
+}
 function Sync-Exporter {
+  $script:exporterOk = $false
   $t = Get-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue
   if (-not $t) { return }
+  $want = Get-IndesignSid
+  if (-not $want) { if (-not $script:warnedUser) { Write-Log 'InDesign exporter off: config has no "indesignUser"'; $script:warnedUser = $true }; return }
   $user = [string]$t.Principal.UserId
-  if (-not $user -or $user -match '^(SYSTEM|NT AUTHORITY)') { return }
-  if (-not (Sync-Handoff $user)) { return }
+  $got = try { (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier]) } catch { $null }
+  if (-not $got -or $got.Value -ne $want.Value) {
+    if ($script:warnedUser -ne $user) { Write-Log "InDesign exporter off: the task runs as $user, not the configured exporter account"; $script:warnedUser = $user }
+    return
+  }
+  if (-not (Sync-Handoff $want)) { return }
   $set = [ordered]@{ indesignProgId = $cfg.indesignProgId; indesignPreset = $cfg.indesignPreset } | ConvertTo-Json -Compress
   $setPath = Join-Path $handoff 'settings.json'
   if (-not (Test-Path $setPath) -or (Get-Content -Raw $setPath).Trim() -ne $set) { Set-Content -Encoding UTF8 -Path $setPath -Value $set }
@@ -130,6 +144,7 @@ function Sync-Exporter {
     $restart = $true
   }
   if ($restart -and $t.State -ne 'Disabled') { Stop-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue }
+  $script:exporterOk = $true
 }
 
 # The hand-off folder's permissions, each a fresh, protected list (nothing inherited from ProgramData), owned by SYSTEM:
@@ -170,8 +185,7 @@ function Test-HandoffAcl([string]$p, [Security.Principal.SecurityIdentifier]$u) 
 # Checked on every poll. A hand-off folder that isn't exactly as set up here (someone else made it first, a list was
 # changed, a .keep is gone) is moved aside and never used, and a new one is made next time. A new folder is made with
 # its permissions in the same call, so no one can get in between.
-function Sync-Handoff([string]$user) {
-  $u = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier])
+function Sync-Handoff([Security.Principal.SecurityIdentifier]$u) {
   $boxes = 'out', 'work'
   if (Test-Path -LiteralPath $handoff) {
     $ok = Test-HandoffAcl $handoff $u
@@ -195,7 +209,7 @@ function Sync-Handoff([string]$user) {
     Set-Acl -LiteralPath $keep -AclObject (New-HandoffAcl $u 'keep')
     Set-Acl -LiteralPath $d -AclObject (New-HandoffAcl $u 'box')
   }
-  Write-Log "InDesign hand-off folder ready for $user"
+  Write-Log "InDesign hand-off folder ready for $($cfg.indesignUser)"
   return $true
 }
 
@@ -289,8 +303,7 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
   $inDir = Join-Path $handoff "in\$key"
   $outDir = Join-Path $handoff "out\$key"
   $stage = Join-Path $handoff "stage\$key"
-  $user = [string](Get-ScheduledTask -TaskName 'Drummond InDesign export').Principal.UserId
-  $u = (New-Object Security.Principal.NTAccount $user).Translate([Security.Principal.SecurityIdentifier])
+  $u = Get-IndesignSid
   # Only SYSTEM makes folders in in; one that isn't ours is never entered or removed.
   if ((Test-Path -LiteralPath $inDir) -and -not (Test-HandoffAcl $inDir $u)) { throw "in\$key is not ours" }
   Remove-HandoffDir $inDir
@@ -668,7 +681,7 @@ Write-Log "helper started, portal $portal"
 do {
   try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
   # InDesign jobs first, on their own lane, while the exporter is alive.
-  if ($inddClient -and (Test-ExporterAlive)) {
+  if ($inddClient -and $script:exporterOk -and (Test-ExporterAlive)) {
     try {
       $ir = $inddClient.GetAsync("$portal/api/pitstop/next?only=indd").Result
       if ([int]$ir.StatusCode -eq 200) { Invoke-Job ($ir.Content.ReadAsStringAsync().Result | ConvertFrom-Json); continue }

@@ -19,7 +19,10 @@ param(
   [string]$PortalUrl = 'https://client-portal.drummondit.workers.dev',
   [string]$Profile = '',
   [string]$ActionList = '',
-  [int]$PollSeconds = 20
+  [int]$PollSeconds = 20,
+  # F-1571: the account the "Drummond InDesign export" task runs as (the signed-in user). Only this account gets the
+  # InDesign hand-off folder; leave it empty to keep the exporter off.
+  [string]$InDesignUser = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,7 +81,7 @@ if ($Install) {
   $cli = Find-Cli
   New-Item -ItemType Directory -Force $dest | Out-Null
   Copy-Item -Force (Join-Path $PSScriptRoot 'PitStopHelper.ps1') $dest
-  [ordered]@{ portalUrl = $PortalUrl; cli = $cli; profile = $Profile; actionList = $ActionList; pollSeconds = $PollSeconds; maxPreviews = 4; keepWork = $false } |
+  [ordered]@{ portalUrl = $PortalUrl; cli = $cli; profile = $Profile; actionList = $ActionList; pollSeconds = $PollSeconds; maxPreviews = 4; keepWork = $false; indesignUser = $InDesignUser } |
     ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $dest 'config.json')
 
   $ss = Read-Host -AsSecureString 'Portal secret for the PitStop helper'
