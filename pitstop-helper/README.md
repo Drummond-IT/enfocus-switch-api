@@ -74,18 +74,21 @@ signed in). That task isn't elevated, so it can't read the helper's folder, and 
 The PitStop helper (SYSTEM) takes the InDesign jobs from the portal itself, on a second lane named "indesign" that it
 opens only while the exporter is alive, and hands each one over through `C:\ProgramData\DrummondInDesignExport`:
 
-| Path | Who may write | Contents |
+| Path | The exporter's user may | Contents |
 |---|---|---|
-| `settings.json`, `PitStopHelper.ps1` | SYSTEM, Administrators | The exporter's settings and its copy of the script; the task runs this copy |
-| `in\<id>` | the exporter's user too | `input.src` (the package or .indd) and `job.json` |
-| `out\<id>` | the exporter's user too | `output.pdf`, then `result.json` (`why` is empty, or a sentence for the customer) |
-| `work\` | the exporter's user too | The exporter's work folders, `indesign.log` and `alive.txt` (touched every 5 seconds) |
+| root, `settings.json`, `PitStopHelper.ps1` | read | The exporter's settings and its copy of the script; the task runs this copy |
+| `stage\<id>` | read | The PitStop helper builds each job here, then moves it into `in` in one step |
+| `in\<id>` | read | `input.src` (the package or .indd) and `job.json`; the exporter copies them to `work\<id>` |
+| `out\<id>` | add and change what it adds | `output.pdf`, then `result.json` (`why` is empty, or a sentence for the customer) |
+| `work\` | add and change what it adds | The exporter's work folders, `indesign.log` and `alive.txt` (touched every 5 seconds) |
 
-The PitStop helper sets the folder and its permissions up, keeps the settings and the script copy current and points
-the task at the copy. It never follows a junction or symlink it finds in `in`, `out` or `work`. The exporter opens the
-InDesign file from the package (links and fonts from its Links and Document fonts folders), stops with a message when
-any link or font is missing and exports with the preset in `"indesignPreset"` (default `[PDF/X-4:2008]`); the PitStop
-helper then checks the PDF with the PitStop profile like any other file.
+SYSTEM and Administrators own the folder and have full control. The exporter's user can't delete or replace `in`,
+`out` or `work`, and each holds a `.keep` file it can't remove, so none can be emptied and turned into a junction. A
+hand-off folder that someone else made first is moved aside, never used. Before each read, move or removal, the PitStop
+helper checks every part of the path for junctions and symlinks, and it removes folders with `rd`, which never enters
+one. The exporter opens the InDesign file from the package (links and fonts from its Links and Document fonts
+folders), stops with a message when any link or font is missing and exports with the preset in `"indesignPreset"`
+(default `[PDF/X-4:2008]`); the PitStop helper then checks the PDF with the PitStop profile like any other file.
 
 The task runs at the normal (not elevated) level, so it can use the InDesign someone has open (D327 b). It opens the
 customer's document without a window, never touches other open documents, puts back the settings it changes, closes

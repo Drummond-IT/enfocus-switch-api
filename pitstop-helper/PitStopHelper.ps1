@@ -104,19 +104,40 @@ if ($SelfUpdate) {
 
 function Esc([string]$s) { [Security.SecurityElement]::Escape($s) }
 
-# Sets up the hand-off folder for the InDesign exporter task: SYSTEM and Administrators full; the task's own user may
-# read it and change files only in its in, out and work folders (and nowhere in the helper's folder). Writes the
-# exporter's settings and a copy of this script, and points the task at that copy. The portal secret never goes there.
+# Sets up the hand-off folder for the InDesign exporter task. SYSTEM and Administrators have full control and own it.
+# The task's own user may read it, add items to in, out and work and change what it adds there, but can't delete or
+# replace those three folders (no delete right on them, none on the root) and can't empty them: each holds a .keep
+# file it can't remove, so none can be turned into a junction. It gets nothing in the helper's folder, and the portal
+# secret never goes here. Writes the exporter's settings and a copy of this script, and points the task at that copy.
 function Sync-Exporter {
   $t = Get-ScheduledTask -TaskName 'Drummond InDesign export' -ErrorAction SilentlyContinue
   if (-not $t) { return }
   $user = [string]$t.Principal.UserId
   if (-not $user -or $user -match '^(SYSTEM|NT AUTHORITY)') { return }
-  $subs = @('in', 'out', 'work' | ForEach-Object { Join-Path $handoff $_ })
-  foreach ($d in @($handoff) + $subs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
   if ($script:handoffAcl -ne $user) {
-    icacls $handoff /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' "${user}:(OI)(CI)RX" | Out-Null
-    foreach ($d in $subs) { icacls $d /grant:r "${user}:(OI)(CI)M" | Out-Null }
+    # A folder someone else made first (or a link) is moved aside, never used.
+    if (Test-Path -LiteralPath $handoff) {
+      $own = (Get-Acl -LiteralPath $handoff).GetOwner([Security.Principal.SecurityIdentifier]).Value
+      if (-not (Test-Plain $handoff) -or $own -notin 'S-1-5-18', 'S-1-5-32-544') {
+        $aside = "$handoff.untrusted-$((Get-Date).ToString('yyyyMMddHHmmss'))"
+        [IO.Directory]::Move($handoff, $aside)
+        Write-Log "InDesign hand-off folder was not ours (owner $own); moved aside to $aside"
+      }
+    }
+    New-Item -ItemType Directory -Force -Path $handoff | Out-Null
+    icacls $handoff /setowner '*S-1-5-18' | Out-Null
+    icacls $handoff /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${user}:(OI)(CI)RX" | Out-Null
+    foreach ($n in 'in', 'out', 'work', 'stage') {
+      $d = Join-Path $handoff $n
+      New-Item -ItemType Directory -Force -Path $d | Out-Null
+      if (-not (Test-PlainPath $d)) { throw "the hand-off folder $n is a link" }
+      if ($n -ne 'stage') {
+        icacls $d /grant:r "${user}:(RX,WD,AD)" "${user}:(OI)(CI)(IO)M" | Out-Null
+        $keep = Join-Path $d '.keep'
+        if (-not (Test-Path -LiteralPath $keep)) { Set-Content -LiteralPath $keep -Value 'Keeps this folder from being emptied (F-1571).' }
+        icacls $keep /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${user}:R" | Out-Null
+      }
+    }
     $script:handoffAcl = $user
     Write-Log "InDesign hand-off folder ready for $user"
   }
@@ -152,7 +173,25 @@ function Test-Plain([string]$p) {
   $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
   (-not $i) -or -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)
 }
-function Remove-HandoffDir([string]$p) { if (Test-Path -LiteralPath $p) { cmd /c rd /s /q "`"$p`"" 2>$null | Out-Null } }
+# Every part of $p from the hand-off folder down must be a plain folder or file, checked just before each use.
+function Test-PlainPath([string]$p) {
+  $base = [IO.Path]::GetFullPath($handoff).TrimEnd('\')
+  $full = [IO.Path]::GetFullPath($p).TrimEnd('\')
+  if (-not $full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+  $cur = $base
+  if (-not (Test-Plain $cur)) { return $false }
+  foreach ($part in ($full.Substring($base.Length) -split '\\' | Where-Object { $_ })) {
+    $cur = Join-Path $cur $part
+    if (-not (Test-Plain $cur)) { return $false }
+  }
+  return $true
+}
+# rd removes a junction itself without entering it; the parents are checked first.
+function Remove-HandoffDir([string]$p) {
+  if (-not (Test-Path -LiteralPath $p)) { return }
+  if (-not (Test-PlainPath (Split-Path $p))) { Write-Log "not removing $p: a link on the way"; return }
+  cmd /c rd /s /q "`"$p`"" 2>$null | Out-Null
+}
 
 # The PitStop helper's side of an InDesign job: put the file in in\<id>, wait for out\<id>\result.json from the
 # exporter (15 minutes at most), and copy the PDF it made to $pdfOut. Returns '' or a sentence for the customer.
@@ -161,13 +200,15 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
   $inDir = Join-Path $handoff "in\$key"
   $outDir = Join-Path $handoff "out\$key"
   Remove-HandoffDir $inDir; Remove-HandoffDir $outDir
-  $stage = Join-Path $handoff "in\.$key"
+  # The job is built in stage, where the exporter's user can only read, then moved into in in one step. A folder the
+  # user put at in\<id> first makes the move fail instead of being written through.
+  $stage = Join-Path $handoff "stage\$key"
   Remove-HandoffDir $stage
   New-Item -ItemType Directory -Path $stage | Out-Null
-  if (-not ((Test-Plain (Join-Path $handoff 'in')) -and (Test-Plain $stage))) { throw 'the in folder is a link' }
   Copy-Item -Force $src (Join-Path $stage 'input.src')
   @{ name = [string]$name } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $stage 'job.json')
-  Rename-Item $stage $key   # the exporter sees the job only once both files are in place
+  if (-not (Test-PlainPath (Join-Path $handoff 'in'))) { Remove-HandoffDir $stage; throw 'the in folder is a link' }
+  try { [IO.Directory]::Move($stage, $inDir) } catch { Remove-HandoffDir $stage; throw "could not hand the job over: $($_.Exception.Message)" }
   try {
     $until = (Get-Date).AddMinutes(15)
     $res = Join-Path $outDir 'result.json'
@@ -177,10 +218,11 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
     }
     Start-Sleep -Milliseconds 500
     $pdf = Join-Path $outDir 'output.pdf'
-    if (-not ((Test-Plain $outDir) -and (Test-Plain $res) -and (Test-Plain $pdf))) { Write-Log "job $id hand-off refused: a link in the out folder"; return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
+    if (-not ((Test-PlainPath $res) -and (Test-PlainPath $pdf))) { Write-Log "job $id hand-off refused: a link in the out folder"; return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
     $why = [string](Get-Content -Raw $res | ConvertFrom-Json).why
     if ($why) { return $why.Substring(0, [Math]::Min(500, $why.Length)) }
     if (-not (Test-Path $pdf)) { return "We couldn't make the PDF from your InDesign file." }
+    if (-not (Test-PlainPath $pdf)) { return "We couldn't make the PDF from your InDesign file. Prepress will take a look." }
     Copy-Item -Force $pdf $pdfOut
     return ''
   } finally { Remove-HandoffDir $inDir; Remove-HandoffDir $outDir }
@@ -488,12 +530,15 @@ if ($InDesign) {
   do {
     try {
       Set-Content -Path (Join-Path $work 'alive.txt') -Value ((Get-Date).ToUniversalTime().ToString('u'))
-      $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.*' } | Sort-Object LastWriteTime | Select-Object -First 1
+      # The exporter may only read in\<id> (the PitStop helper removes it), so it copies the job into work\<id>. A job with
+      # an out\<id> is already done.
+      $next = Get-ChildItem -LiteralPath (Join-Path $handoff 'in') -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath (Join-Path $handoff "out\$($_.Name)")) } | Sort-Object LastWriteTime | Select-Object -First 1
       if ($next) {
         $key = $next.Name
         $dir = Join-Path $work $key
         Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-        Move-Item -LiteralPath $next.FullName $dir
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item -LiteralPath (Join-Path $next.FullName 'input.src'), (Join-Path $next.FullName 'job.json') -Destination $dir
         $outDir = Join-Path $handoff "out\$key"
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
         $why = ''
