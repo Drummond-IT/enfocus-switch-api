@@ -81,7 +81,8 @@ if (-not $InDesign) {
   # The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
   $toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
   # F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
-  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf' }
+  # F-2157: separations and ink coverage, also with Ghostscript, as tool "seps".
+  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf'; $toolNames += 'seps' }
   $client = New-PortalClient 'pitstop' ($toolNames -join ',')
   # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
   $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
@@ -602,6 +603,30 @@ function Invoke-Job($job) {
         Write-Log "job $($job.id) ghostscript failed: $($gs.ExitCode)"
         return
       }
+    } elseif ($tool -and $job.tool -eq 'seps') {
+      # F-2157: separations and ink coverage. Ghostscript's tiffsep writes one 8-bit gray TIFF per plate a page (0 is
+      # full ink), PackBits-compressed, at 36 dpi, for the first 6 pages; the portal draws them and adds them up in the browser.
+      # The file isn't changed and isn't preflighted again.
+      $sepArgs = @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dQUIET', '-sDEVICE=tiffsep', '-r36', '-sCompression=pack', '-dFirstPage=1', '-dLastPage=6', "-sOutputFile=`"$(Join-Path $dir 'sep%03d.tif')`"", "`"$in`"")
+      $gs = Start-Process -FilePath $cfg.ghostscript -ArgumentList $sepArgs -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $dir 'gs-stderr.txt')
+      $plates = @(Get-ChildItem -LiteralPath $dir -File -Filter 'sep*.tif' | Where-Object { $_.Name -match '^sep\d{3}\(.+\)\.tif$' } | Sort-Object Name | Select-Object -First 48)
+      if ($gs.ExitCode -ne 0 -or -not $plates.Count) {
+        Send-Result $job.id 'error' "We couldn't read this file's separations. Prepress will take a look." @{}
+        Write-Log "job $($job.id) separations failed: $($gs.ExitCode)"
+        return
+      }
+      $files = @{}
+      $fields = @{}
+      $i = 0
+      foreach ($p in $plates) {
+        if ($p.Name -notmatch '^sep(\d{3})\((.+)\)\.tif$') { continue }
+        $i++
+        $files["plate$i"] = $p.FullName
+        $fields["plateinfo$i"] = "$([int]$Matches[1])|$($Matches[2])"
+      }
+      Send-Result $job.id 'ok' '' $files $fields
+      Write-Log "job $($job.id) separations: $i plates"
+      return
     } elseif ($tool) {
       # The tool's action lists (config "tools", one array per tool name). A tool that isn't set up here is an error,
       # so the customer is told rather than given an unchanged copy.
