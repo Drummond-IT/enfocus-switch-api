@@ -81,7 +81,8 @@ if (-not $InDesign) {
   # The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
   $toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
   # F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
-  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf' }
+  # F-2157: separations and ink coverage, also with Ghostscript, as tool "seps".
+  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf'; $toolNames += 'seps' }
   $client = New-PortalClient 'pitstop' ($toolNames -join ',')
   # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
   $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
@@ -423,14 +424,19 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
   # D327 b: an InDesign someone has open is shared. The document opens without a window, the settings changed here are
   # put back, and only an InDesign the exporter started itself is quit.
   $wasOpen = [bool](Get-Process -Name 'InDesign' -ErrorAction SilentlyContinue)
+  # OI-296: the step a COM error came from is logged with it (an E_FAIL alone doesn't say where).
+  $script:inddStep = 'start InDesign'
   $app = New-Object -ComObject $inddProgId
+  $script:inddStep = 'settings'
   $interaction = $app.ScriptPreferences.UserInteractionLevel
   try {
   $app.ScriptPreferences.UserInteractionLevel = 1699640946   # never interact
   $checkAtOpen = $app.LinkingPreferences.CheckLinksAtOpen
   $app.LinkingPreferences.CheckLinksAtOpen = $false          # don't look links up while opening; the loop below checks paths first
+  $script:inddStep = "open $($doc.Name) (InDesign $($app.Version), was open: $wasOpen)"
   try { $d = $app.Open($doc.FullName, $false) } catch { $app.LinkingPreferences.CheckLinksAtOpen = $checkAtOpen; throw }
   try {
+    $script:inddStep = 'links'
     $bad = @()
     for ($n = 1; $n -le $d.Links.Count; $n++) {
       $l = $d.Links.Item($n)
@@ -438,13 +444,20 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
       elseif ($l.Status -eq 1819109747) { $bad += $l.Name }        # missing
       elseif ($l.Status -eq 1819242340) { [void]$l.Update() }      # out of date (times changed by the zip): read the file again
     }
+    $script:inddStep = 'fonts'
     for ($n = 1; $n -le $d.Fonts.Count; $n++) {
       $f = $d.Fonts.Item($n)
       if ($f.Status -ne 1718831470) { $bad += $f.Name }            # not installed or substituted
     }
     if ($bad.Count) { return "We couldn't make the PDF: these aren't in the package: $((($bad | Select-Object -First 15) -join ', '))." }
+    $script:inddStep = 'preset'
     $presetName = if ($cfg.indesignPreset) { $cfg.indesignPreset } else { '[PDF/X-4:2008]' }
-    $d.Export(1952403524, $pdfOut, $false, $app.PDFExportPresets.Item($presetName))   # PDF
+    # A missing preset name falls back to any PDF/X-4 preset this InDesign has.
+    $preset = $null
+    for ($n = 1; $n -le $app.PDFExportPresets.Count; $n++) { $p = $app.PDFExportPresets.Item($n); if ($p.Name -eq $presetName) { $preset = $p; break }; if (-not $preset -and $p.Name -like '*PDF/X-4*') { $preset = $p } }
+    if (-not $preset) { throw "no PDF export preset named $presetName" }
+    $script:inddStep = "export with $($preset.Name)"
+    $d.Export(1952403524, $pdfOut, $false, $preset)   # PDF
   } finally { $d.Close(1852776480); $app.LinkingPreferences.CheckLinksAtOpen = $checkAtOpen }   # don't save
   } finally {
     try { $app.ScriptPreferences.UserInteractionLevel = $interaction } catch {}
@@ -602,6 +615,30 @@ function Invoke-Job($job) {
         Write-Log "job $($job.id) ghostscript failed: $($gs.ExitCode)"
         return
       }
+    } elseif ($tool -and $job.tool -eq 'seps') {
+      # F-2157: separations and ink coverage. Ghostscript's tiffsep writes one 8-bit gray TIFF per plate a page (0 is
+      # full ink), PackBits-compressed, at 36 dpi, for the first 6 pages; the portal draws them and adds them up in the browser.
+      # The file isn't changed and isn't preflighted again.
+      $sepArgs = @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dQUIET', '-sDEVICE=tiffsep', '-r36', '-sCompression=pack', '-dFirstPage=1', '-dLastPage=6', "-sOutputFile=`"$(Join-Path $dir 'sep%03d.tif')`"", "`"$in`"")
+      $gs = Start-Process -FilePath $cfg.ghostscript -ArgumentList $sepArgs -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $dir 'gs-stderr.txt')
+      $plates = @(Get-ChildItem -LiteralPath $dir -File -Filter 'sep*.tif' | Where-Object { $_.Name -match '^sep\d{3}\(.+\)\.tif$' } | Sort-Object Name | Select-Object -First 48)
+      if ($gs.ExitCode -ne 0 -or -not $plates.Count) {
+        Send-Result $job.id 'error' "We couldn't read this file's separations. Prepress will take a look." @{}
+        Write-Log "job $($job.id) separations failed: $($gs.ExitCode)"
+        return
+      }
+      $files = @{}
+      $fields = @{}
+      $i = 0
+      foreach ($p in $plates) {
+        if ($p.Name -notmatch '^sep(\d{3})\((.+)\)\.tif$') { continue }
+        $i++
+        $files["plate$i"] = $p.FullName
+        $fields["plateinfo$i"] = "$([int]$Matches[1])|$($Matches[2])"
+      }
+      Send-Result $job.id 'ok' '' $files $fields
+      Write-Log "job $($job.id) separations: $i plates"
+      return
     } elseif ($tool) {
       # The tool's action lists (config "tools", one array per tool name). A tool that isn't set up here is an error,
       # so the customer is told rather than given an unchanged copy.
@@ -664,12 +701,13 @@ if ($InDesign) {
         Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
         $why = ''
+        $script:inddStep = 'read job'
         try {
           $jobName = [string](Get-Content -Raw (Join-Path $dir 'job.json') | ConvertFrom-Json).name
           $pdf = Join-Path $dir 'output.pdf'
           $why = Export-InDesign (Join-Path $dir 'input.src') $dir $jobName $pdf
           if (-not $why) { Copy-Item -Force $pdf (Join-Path $outDir 'output.pdf') }
-        } catch { $why = "We couldn't make the PDF from your InDesign file. Prepress will take a look."; Write-Log "job $key error: $($_.Exception.Message)" }
+        } catch { $why = "We couldn't make the PDF from your InDesign file. Prepress will take a look."; Write-Log "job $key error at $($script:inddStep): $($_.Exception.Message)" }
         @{ why = $why } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $outDir 'result.json')
         Write-Log "job $key $(if ($why) { "indesign: $why" } else { 'PDF made' })"
         if (-not $cfg.keepWork) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }

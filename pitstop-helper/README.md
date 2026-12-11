@@ -61,6 +61,10 @@ The portal's file tools that need PitStop (print-ready PDF/X-4, grayscale, one c
 EPS and PostScript files become PDFs with Ghostscript (F-1505) when `config.json` has `"ghostscript"`, the path to
 `gswin64c.exe` (already on switch03). Ghostscript runs with `-dSAFER`. The helper then reports tool `topdf`.
 
+With the same `"ghostscript"` setting the helper also reports tool `seps` (F-2157): Ghostscript's `tiffsep` device
+writes one 36 dpi gray plate a color for the first 6 pages (PackBits TIFFs, at most 48), sent back as `plate1`..`plateN`
+with `plateinfo1`..`plateinfoN` = `page|plate name`. The portal draws the plates and the ink total in the browser.
+
 The portal offers a tool only after the helper reports it. The lists are PitStop Server's stock lists, named by path
 (read only), or new lists kept in the helper's own `tools` folder; existing PitStop resources are never changed.
 
