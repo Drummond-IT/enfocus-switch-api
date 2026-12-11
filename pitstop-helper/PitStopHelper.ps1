@@ -424,14 +424,19 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
   # D327 b: an InDesign someone has open is shared. The document opens without a window, the settings changed here are
   # put back, and only an InDesign the exporter started itself is quit.
   $wasOpen = [bool](Get-Process -Name 'InDesign' -ErrorAction SilentlyContinue)
+  # OI-296: the step a COM error came from is logged with it (an E_FAIL alone doesn't say where).
+  $script:inddStep = 'start InDesign'
   $app = New-Object -ComObject $inddProgId
+  $script:inddStep = 'settings'
   $interaction = $app.ScriptPreferences.UserInteractionLevel
   try {
   $app.ScriptPreferences.UserInteractionLevel = 1699640946   # never interact
   $checkAtOpen = $app.LinkingPreferences.CheckLinksAtOpen
   $app.LinkingPreferences.CheckLinksAtOpen = $false          # don't look links up while opening; the loop below checks paths first
+  $script:inddStep = "open $($doc.Name) (InDesign $($app.Version), was open: $wasOpen)"
   try { $d = $app.Open($doc.FullName, $false) } catch { $app.LinkingPreferences.CheckLinksAtOpen = $checkAtOpen; throw }
   try {
+    $script:inddStep = 'links'
     $bad = @()
     for ($n = 1; $n -le $d.Links.Count; $n++) {
       $l = $d.Links.Item($n)
@@ -439,13 +444,20 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
       elseif ($l.Status -eq 1819109747) { $bad += $l.Name }        # missing
       elseif ($l.Status -eq 1819242340) { [void]$l.Update() }      # out of date (times changed by the zip): read the file again
     }
+    $script:inddStep = 'fonts'
     for ($n = 1; $n -le $d.Fonts.Count; $n++) {
       $f = $d.Fonts.Item($n)
       if ($f.Status -ne 1718831470) { $bad += $f.Name }            # not installed or substituted
     }
     if ($bad.Count) { return "We couldn't make the PDF: these aren't in the package: $((($bad | Select-Object -First 15) -join ', '))." }
+    $script:inddStep = 'preset'
     $presetName = if ($cfg.indesignPreset) { $cfg.indesignPreset } else { '[PDF/X-4:2008]' }
-    $d.Export(1952403524, $pdfOut, $false, $app.PDFExportPresets.Item($presetName))   # PDF
+    # A missing preset name falls back to any PDF/X-4 preset this InDesign has.
+    $preset = $null
+    for ($n = 1; $n -le $app.PDFExportPresets.Count; $n++) { $p = $app.PDFExportPresets.Item($n); if ($p.Name -eq $presetName) { $preset = $p; break }; if (-not $preset -and $p.Name -like '*PDF/X-4*') { $preset = $p } }
+    if (-not $preset) { throw "no PDF export preset named $presetName" }
+    $script:inddStep = "export with $($preset.Name)"
+    $d.Export(1952403524, $pdfOut, $false, $preset)   # PDF
   } finally { $d.Close(1852776480); $app.LinkingPreferences.CheckLinksAtOpen = $checkAtOpen }   # don't save
   } finally {
     try { $app.ScriptPreferences.UserInteractionLevel = $interaction } catch {}
@@ -689,12 +701,13 @@ if ($InDesign) {
         Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
         $why = ''
+        $script:inddStep = 'read job'
         try {
           $jobName = [string](Get-Content -Raw (Join-Path $dir 'job.json') | ConvertFrom-Json).name
           $pdf = Join-Path $dir 'output.pdf'
           $why = Export-InDesign (Join-Path $dir 'input.src') $dir $jobName $pdf
           if (-not $why) { Copy-Item -Force $pdf (Join-Path $outDir 'output.pdf') }
-        } catch { $why = "We couldn't make the PDF from your InDesign file. Prepress will take a look."; Write-Log "job $key error: $($_.Exception.Message)" }
+        } catch { $why = "We couldn't make the PDF from your InDesign file. Prepress will take a look."; Write-Log "job $key error at $($script:inddStep): $($_.Exception.Message)" }
         @{ why = $why } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $outDir 'result.json')
         Write-Log "job $key $(if ($why) { "indesign: $why" } else { 'PDF made' })"
         if (-not $cfg.keepWork) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
