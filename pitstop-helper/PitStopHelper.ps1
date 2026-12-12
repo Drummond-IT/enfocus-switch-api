@@ -535,7 +535,11 @@ function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [s
 "@
   $cfgFile = Join-Path (Split-Path $in) 'config.xml'
   [IO.File]::WriteAllText($cfgFile, $xml, (New-Object Text.UTF8Encoding $false))
-  $p = Start-Process -FilePath $cfg.cli -ArgumentList @('-config', "`"$cfgFile`"") -Wait -PassThru -NoNewWindow `
+  # F-2306 fix: the CLI only converts an image when -imageInput is on the command line, even with InputImage in the
+  # config (without it: "Image type is not supported", library error 3035).
+  $cliArgs = @('-config', "`"$cfgFile`"")
+  if ($Image) { $cliArgs += '-imageInput' }
+  $p = Start-Process -FilePath $cfg.cli -ArgumentList $cliArgs -Wait -PassThru -NoNewWindow `
     -RedirectStandardError (Join-Path (Split-Path $in) 'stderr.txt') -RedirectStandardOutput (Join-Path (Split-Path $in) 'stdout.txt')
   return $p.ExitCode
 }
