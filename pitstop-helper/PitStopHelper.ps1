@@ -10,7 +10,9 @@
 #   GET  {file}                                -> the file bytes (same bearer secret)
 #   POST {portal}/api/pitstop/result?id=...    multipart: status (ok|error), message, report (report.json),
 #                                              fixed (fixed.pdf, fix and tool jobs), preview1..previewN (PNG, first pages),
-#                                              pages (one letter a page: c color, k black only, w empty; F-1498)
+#                                              pages (one letter a page: c color, k black only, w empty; F-1498),
+#                                              reportpdf (PitStop's PDF report, F-2303), picture1..12 (JPEG proof
+#                                              pictures of a "jpeg" tool job, F-2304)
 #   Every call sends Authorization: Bearer <secret>. The report is PitStop's JSON report, which the portal already
 #   reads with summariseReport() in src/switch.js.
 #
@@ -85,6 +87,19 @@ if (-not $InDesign) {
   if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf'; $toolNames += 'seps' }
   # F-2301: flattening needs only the CLI itself, so it is always offered (config "noFlatten": true turns it off).
   if (-not $cfg.noFlatten) { $toolNames += 'flatten' }
+  # F-2304: proof pictures (JPEG, trimmed, RGB) and F-2306: TIFF to PDF need only the CLI too (config "noJpeg",
+  # "noTiff" turn them off).
+  if (-not $cfg.noJpeg) { $toolNames += 'jpeg' }
+  if (-not $cfg.noTiff) { $toolNames += 'tiff' }
+  # F-2305: a check against the Ghent Workgroup print standard, offered only when its preflight profile is found:
+  # config "gwgProfile" (a full path), else the newest GWG sheetfed CMYK profile in PitStop Server's own library.
+  $profilesRoot = if ($cfg.stockProfiles) { $cfg.stockProfiles } else { 'C:\Program Files\Enfocus\Enfocus PitStop Server 26\Resources\PDF Profiles' }
+  $gwgProfile = if ($cfg.gwgProfile -and (Test-Path $cfg.gwgProfile)) { $cfg.gwgProfile } else {
+    $all = @(if (Test-Path $profilesRoot) { Get-ChildItem -Path $profilesRoot -Recurse -File -Filter '*.ppp' -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -match 'GWG' } })
+    $pick = @($all | Where-Object { $_.BaseName -match 'Sheet' -and $_.BaseName -match 'CMYK' -and $_.BaseName -notmatch 'Spot|RGB' } | Sort-Object BaseName -Descending) + @($all | Sort-Object BaseName -Descending)
+    if ($pick.Count) { $pick[0].FullName } else { $null }
+  }
+  if ($gwgProfile) { $toolNames += 'gwg' }
   $client = New-PortalClient 'pitstop' ($toolNames -join ',')
   # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
   $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
@@ -488,11 +503,16 @@ function Get-FlattenXml {
 # One CLI run: a config XML with the mutators in order (action list first, then the preflight profile), the JSON
 # report, and the output PDF for fix jobs. Returns the CLI exit code; preflight findings never make it nonzero.
 # With -Flatten the file is flattened first (F-2301), then the mutators run.
-function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [switch]$Flatten) {
+# F-2303: with $reportPdf the run also writes PitStop's PDF report there. F-2306: with -Image the input is a TIFF (or
+# another image), made into a PDF by the same run, at the size its own resolution gives.
+function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [switch]$Flatten, $reportPdf = $null, [switch]$Image) {
   $m = ($mutators | ForEach-Object {
     if ($_ -match '\.eal$') { "<cf:ActionList>$(Esc $_)</cf:ActionList>" } else { "<cf:PreflightProfile>$(Esc $_)</cf:PreflightProfile>" }
   }) -join "`n    "
   $outXml = if ($out) { "<cf:OutputPDF><cf:OutputPath>$(Esc $out)</cf:OutputPath></cf:OutputPDF>" } else { '' }
+  $inXml = if ($Image) { "<cf:InputImage><cf:InputPath>$(Esc $in)</cf:InputPath></cf:InputImage>" } else { "<cf:InputPDF><cf:InputPath>$(Esc $in)</cf:InputPath></cf:InputPDF>" }
+  $tpl = if ($cfg.reportTemplate -and (Test-Path $cfg.reportTemplate)) { "<cf:ReportTemplatePath>$(Esc $cfg.reportTemplate)</cf:ReportTemplatePath>" } else { '' }
+  $pdfRepXml = if ($reportPdf) { "<cf:ReportPDF><cf:ReportPath>$(Esc $reportPdf)</cf:ReportPath>$tpl</cf:ReportPDF>" } else { '' }
   $flatXml = if ($Flatten) { Get-FlattenXml } else { '' }
   $cmXml = if ($Flatten) { '<cf:ColorManagement><cf:AllObjects><cf:Enabled>true</cf:Enabled><cf:SourceICCProfiles></cf:SourceICCProfiles></cf:AllObjects></cf:ColorManagement>' } else { '' }
   $xml = @"
@@ -502,9 +522,9 @@ function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [s
   <cf:Initialize><cf:ProcessingMethod>$procMethod</cf:ProcessingMethod></cf:Initialize>
   <cf:TaskReport><cf:TaskReportPath>$(Esc $taskReport)</cf:TaskReportPath></cf:TaskReport>
   <cf:Process>
-    <cf:InputPDF><cf:InputPath>$(Esc $in)</cf:InputPath></cf:InputPDF>
+    $inXml
     $outXml
-    <cf:Reports><cf:ReportJSON><cf:ReportPath>$(Esc $report)</cf:ReportPath><cf:MaxReportedNbItemsPerCategory>50</cf:MaxReportedNbItemsPerCategory><cf:MaxReportedNbOccurrencesPerItem>20</cf:MaxReportedNbOccurrencesPerItem></cf:ReportJSON></cf:Reports>
+    <cf:Reports>$pdfRepXml<cf:ReportJSON><cf:ReportPath>$(Esc $report)</cf:ReportPath><cf:MaxReportedNbItemsPerCategory>50</cf:MaxReportedNbItemsPerCategory><cf:MaxReportedNbOccurrencesPerItem>20</cf:MaxReportedNbOccurrencesPerItem></cf:ReportJSON></cf:Reports>
     $flatXml
     <cf:Mutators>
     $m
@@ -549,6 +569,38 @@ function Get-Previews($pdf, $dir) {
     -RedirectStandardError (Join-Path $dir 'preview-stderr.txt') -RedirectStandardOutput (Join-Path $dir 'preview-stdout.txt')
   if ($p.ExitCode -ne 0) { return @() }
   Get-ChildItem $dir -Filter 'preview_*.png' | Sort-Object { [int]($_.BaseName -replace '\D', '') }
+}
+
+# F-2304: proof pictures, JPEG, RGB, cut at the trim, 1600 px wide (config "jpegWidth"), every page; the first 12 are
+# sent. For approval and sharing, not for printing. EnforceInternal like every run.
+function Get-ProofImages($pdf, $dir) {
+  $pattern = Join-Path $dir 'proof_%1.jpg'
+  $w = if ($cfg.jpegWidth) { [int]$cfg.jpegWidth } else { 1600 }
+  $xml = @"
+<?xml version="1.0" encoding="utf-8"?>
+<cf:Configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:cf="http://www.enfocus.com/PitStop/25.03/PitStopServerCLI_Configuration.xsd">
+  <cf:Versioning><cf:Version>15</cf:Version><cf:VersioningStrategy>BestEffort</cf:VersioningStrategy></cf:Versioning>
+  <cf:Initialize><cf:ProcessingMethod>EnforceInternal</cf:ProcessingMethod></cf:Initialize>
+  <cf:ExportImage>
+    <cf:InputPDF><cf:InputPath>$(Esc $pdf)</cf:InputPath></cf:InputPDF>
+    <cf:OutputImages><cf:OutputPath>$(Esc $pattern)</cf:OutputPath><cf:SaveOptions FileType="JPEG"><cf:Progressive>false</cf:Progressive><cf:CompressionLevel>Low</cf:CompressionLevel></cf:SaveOptions></cf:OutputImages>
+    <cf:RenderOptions>
+      <cf:RenderType>Composite</cf:RenderType>
+      <cf:OutputColorSpace>DeviceRGB</cf:OutputColorSpace>
+      <cf:RenderArea>TrimBox</cf:RenderArea>
+      <cf:ImageDimensions><cf:Width>$w</cf:Width></cf:ImageDimensions>
+      <cf:IncludeEmptyPages>true</cf:IncludeEmptyPages>
+      <cf:AntiAliasing>true</cf:AntiAliasing>
+    </cf:RenderOptions>
+  </cf:ExportImage>
+</cf:Configuration>
+"@
+  $cfgFile = Join-Path $dir 'proof.xml'
+  [IO.File]::WriteAllText($cfgFile, $xml, (New-Object Text.UTF8Encoding $false))
+  $p = Start-Process -FilePath $cfg.cli -ArgumentList @('-config', "`"$cfgFile`"") -Wait -PassThru -NoNewWindow `
+    -RedirectStandardError (Join-Path $dir 'proof-stderr.txt') -RedirectStandardOutput (Join-Path $dir 'proof-stdout.txt')
+  if ($p.ExitCode -ne 0) { Write-Log "proof pictures failed: $($p.ExitCode)"; return @() }
+  @(Get-ChildItem $dir -Filter 'proof_*.jpg' | Sort-Object { [int]($_.BaseName -replace '\D', '') } | Select-Object -First 12)
 }
 
 # F-1498: what each rendered page holds, one letter a page: c (some color), k (black and grays only) or w (empty).
@@ -626,6 +678,8 @@ function Invoke-Job($job) {
     $mutators = @()
     $applied = @()
     $flatten = $false
+    $image = $false
+    $gwg = $false
     if ($fix -and $job.fixes) { $applied = @(Find-StockLists @($job.fixes)) }
     if ($fix) { if ($applied.Count) { $mutators += @($applied | ForEach-Object { $_.path }) } else { $mutators += $cfg.actionList } }
     if ($tool -and $job.tool -eq 'indd') {
@@ -670,6 +724,28 @@ function Invoke-Job($job) {
     } elseif ($tool -and $job.tool -eq 'flatten') {
       # F-2301: transparency flattened by the CLI, then checked against the profile like any tool's copy.
       $flatten = $true
+    } elseif ($tool -and $job.tool -eq 'jpeg') {
+      # F-2304: proof pictures only; the file isn't changed and isn't checked again.
+      $jpgs = @(Get-ProofImages $in $dir)
+      if (-not $jpgs.Count) {
+        Send-Result $job.id 'error' "We couldn't make pictures of this file. Prepress will take a look." @{}
+        return
+      }
+      $files = @{}
+      $i = 0
+      foreach ($j in $jpgs) { $i++; $files["picture$i"] = $j.FullName }
+      Send-Result $job.id 'ok' '' $files @{}
+      Write-Log "job $($job.id) proof pictures: $i"
+      return
+    } elseif ($tool -and $job.tool -eq 'tiff') {
+      # F-2306: a TIFF made into a PDF by the CLI in the same run that checks it.
+      $src = Join-Path $dir 'input.tif'
+      Move-Item -Force $in $src
+      $in = $src
+      $image = $true
+    } elseif ($tool -and $job.tool -eq 'gwg') {
+      # F-2305: checked against the print standard's profile instead of ours; the file isn't changed.
+      $gwg = $true
     } elseif ($tool) {
       # The tool's action lists (config "tools", one array per tool name). A tool that isn't set up here is an error,
       # so the customer is told rather than given an unchanged copy.
@@ -681,16 +757,23 @@ function Invoke-Job($job) {
       }
       $mutators += $lists
     }
-    $mutators += $cfg.profile
-    $code = Invoke-PitStop $in $out $report $mutators $task -Flatten:$flatten
+    $mutators += $(if ($gwg) { $gwgProfile } else { $cfg.profile })
+    $repPdf = if ($cfg.noReportPdf) { $null } else { Join-Path $dir 'report.pdf' }
+    $code = Invoke-PitStop $in $out $report $mutators $task -Flatten:$flatten -reportPdf $repPdf -Image:$image
     if ($code -ne 0) {
       $err = (Get-Content (Join-Path $dir 'stderr.txt') -ErrorAction SilentlyContinue | Where-Object { $_ } | Select-Object -Last 1)
       Send-Result $job.id 'error' "PitStop could not process the file ($code): $err" @{}
       Write-Log "job $($job.id) failed: $code $err"
       return
     }
+    if ($image -and -not (Test-Path $out)) {
+      Send-Result $job.id 'error' "We couldn't turn this picture into a PDF. Prepress will take a look." @{}
+      Write-Log "job $($job.id) image to PDF made no file"
+      return
+    }
     if ($out -and -not (Test-Path $out)) { Copy-Item $in $out }
     $files = @{ report = $report }
+    if ($repPdf -and (Test-Path $repPdf)) { $files.reportpdf = $repPdf }
     if ($fix -or $tool) { $files.fixed = $out }
     $pngs = @(Get-Previews $(if ($fix -or $tool) { $out } else { $in }) $dir)
     $i = 0
