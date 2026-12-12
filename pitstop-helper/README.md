@@ -65,6 +65,10 @@ With the same `"ghostscript"` setting the helper also reports tool `seps` (F-215
 writes one 36 dpi gray plate a color for the first 6 pages (PackBits TIFFs, at most 48), sent back as `plate1`..`plateN`
 with `plateinfo1`..`plateinfoN` = `page|plate name`. The portal draws the plates and the ink total in the browser.
 
+The helper always reports tool `flatten` (F-2301), which needs only the CLI: the file's transparency is flattened
+(raster/vector balance 75, vectors 1200 ppi, gradients 300 ppi; config `flatten` changes them) and the copy is checked
+against the profile. Config `"noFlatten": true` stops offering it.
+
 The portal offers a tool only after the helper reports it. The lists are PitStop Server's stock lists, named by path
 (read only), or new lists kept in the helper's own `tools` folder; existing PitStop resources are never changed.
 
@@ -110,6 +114,15 @@ order, picked from what the original's check found. The helper indexes `*.eal` f
 (default `C:\Program Files\Enfocus\Enfocus PitStop Server 26\Resources\Action Lists`) by file name, runs those it
 finds, logs any it can't, and posts the names it ran as `applied` (joined by `|`). With none found, config `actionList`
 runs as before. Nothing in PitStop Server's library or Switch's flows is changed.
+
+Drummond One's own copies of action lists go in `D1-Library` beside the script (config `library` names another
+folder; F-2302, D630). A list found there by name wins over the stock library. Copy lists into it; never point it at
+a folder a live hot folder or Switch flow uses.
+
+## Processing method (F-2300, D630)
+Every CLI run uses `ProcessingMethod` `EnforceInternal`: the CLI processes the file itself and never hands it to
+PitStop Server's own queue, so Drummond One work stays out of the production hot folders. Config `processingMethod`
+can name another method for a test; the helper logs it when it isn't `EnforceInternal`.
 
 ## Updating the helper
 

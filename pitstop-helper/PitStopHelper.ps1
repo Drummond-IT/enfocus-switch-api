@@ -83,6 +83,8 @@ if (-not $InDesign) {
   # F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
   # F-2157: separations and ink coverage, also with Ghostscript, as tool "seps".
   if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf'; $toolNames += 'seps' }
+  # F-2301: flattening needs only the CLI itself, so it is always offered (config "noFlatten": true turns it off).
+  if (-not $cfg.noFlatten) { $toolNames += 'flatten' }
   $client = New-PortalClient 'pitstop' ($toolNames -join ',')
   # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
   $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
@@ -467,26 +469,47 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
   return ''
 }
 
+# F-2300 (D630): every CLI run is processed by the CLI itself (EnforceInternal), never handed to PitStop Server's own
+# job queue, so Drummond One work stays out of the production hot folders' queue. Config "processingMethod" can name
+# another method for a test; anything but EnforceInternal is logged.
+$procMethod = if ($cfg.processingMethod) { [string]$cfg.processingMethod } else { 'EnforceInternal' }
+if ($procMethod -ne 'EnforceInternal' -and -not $InDesign) { Write-Log "processing method is $procMethod, not EnforceInternal" }
+
+# F-2301: flattening settings (config "flatten": rasterVectorBalance, vectorResolution, gradientResolution).
+# Flattening needs color management on; with no profiles named, PitStop's default Enfocus ICC profiles are used.
+function Get-FlattenXml {
+  $f = $cfg.flatten
+  $bal = if ($f -and $f.rasterVectorBalance) { [int]$f.rasterVectorBalance } else { 75 }
+  $vec = if ($f -and $f.vectorResolution) { [int]$f.vectorResolution } else { 1200 }
+  $grad = if ($f -and $f.gradientResolution) { [int]$f.gradientResolution } else { 300 }
+  "<cf:Flattening><cf:RasterVectorBalance>$bal</cf:RasterVectorBalance><cf:VectorResolution>$vec</cf:VectorResolution><cf:GradientResolution>$grad</cf:GradientResolution></cf:Flattening>"
+}
+
 # One CLI run: a config XML with the mutators in order (action list first, then the preflight profile), the JSON
 # report, and the output PDF for fix jobs. Returns the CLI exit code; preflight findings never make it nonzero.
-function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport) {
+# With -Flatten the file is flattened first (F-2301), then the mutators run.
+function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [switch]$Flatten) {
   $m = ($mutators | ForEach-Object {
     if ($_ -match '\.eal$') { "<cf:ActionList>$(Esc $_)</cf:ActionList>" } else { "<cf:PreflightProfile>$(Esc $_)</cf:PreflightProfile>" }
   }) -join "`n    "
   $outXml = if ($out) { "<cf:OutputPDF><cf:OutputPath>$(Esc $out)</cf:OutputPath></cf:OutputPDF>" } else { '' }
+  $flatXml = if ($Flatten) { Get-FlattenXml } else { '' }
+  $cmXml = if ($Flatten) { '<cf:ColorManagement><cf:AllObjects><cf:Enabled>true</cf:Enabled><cf:SourceICCProfiles></cf:SourceICCProfiles></cf:AllObjects></cf:ColorManagement>' } else { '' }
   $xml = @"
 <?xml version="1.0" encoding="utf-8"?>
 <cf:Configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:cf="http://www.enfocus.com/PitStop/25.03/PitStopServerCLI_Configuration.xsd">
   <cf:Versioning><cf:Version>15</cf:Version><cf:VersioningStrategy>BestEffort</cf:VersioningStrategy></cf:Versioning>
-  <cf:Initialize><cf:ProcessingMethod>EnforceServer</cf:ProcessingMethod></cf:Initialize>
+  <cf:Initialize><cf:ProcessingMethod>$procMethod</cf:ProcessingMethod></cf:Initialize>
   <cf:TaskReport><cf:TaskReportPath>$(Esc $taskReport)</cf:TaskReportPath></cf:TaskReport>
   <cf:Process>
     <cf:InputPDF><cf:InputPath>$(Esc $in)</cf:InputPath></cf:InputPDF>
     $outXml
     <cf:Reports><cf:ReportJSON><cf:ReportPath>$(Esc $report)</cf:ReportPath><cf:MaxReportedNbItemsPerCategory>50</cf:MaxReportedNbItemsPerCategory><cf:MaxReportedNbOccurrencesPerItem>20</cf:MaxReportedNbOccurrencesPerItem></cf:ReportJSON></cf:Reports>
+    $flatXml
     <cf:Mutators>
     $m
     </cf:Mutators>
+    $cmXml
   </cf:Process>
 </cf:Configuration>
 "@
@@ -573,10 +596,14 @@ function Send-Result($id, $status, $message, $files, $fields = @{}) {
 # PitStop Server's library (config "stockActionLists", default the PitStop Server 26 English library); a name that
 # isn't there is skipped and logged. With none found, the config "actionList" runs as before.
 $stockRoot = if ($cfg.stockActionLists) { $cfg.stockActionLists } else { 'C:\Program Files\Enfocus\Enfocus PitStop Server 26\Resources\Action Lists' }
+# F-2302 (D630): Drummond One's own copies of action lists (config "library", default D1-Library beside this script).
+# A name found there wins over PitStop Server's stock library, and the live hot-folder lists are never read or changed.
+$libraryRoot = if ($cfg.library) { $cfg.library } else { Join-Path $root 'D1-Library' }
 $script:stockIndex = $null
 function Find-StockLists([string[]]$names) {
   if ($null -eq $script:stockIndex) {
     $script:stockIndex = @{}
+    if (Test-Path $libraryRoot) { Get-ChildItem -Path $libraryRoot -Recurse -File -Filter '*.eal' -ErrorAction SilentlyContinue | ForEach-Object { if (-not $script:stockIndex.ContainsKey($_.BaseName)) { $script:stockIndex[$_.BaseName] = $_.FullName } } }
     if (Test-Path $stockRoot) { Get-ChildItem -Path $stockRoot -Recurse -File -Filter '*.eal' -ErrorAction SilentlyContinue | ForEach-Object { if (-not $script:stockIndex.ContainsKey($_.BaseName)) { $script:stockIndex[$_.BaseName] = $_.FullName } } }
   }
   $found = @()
@@ -598,6 +625,7 @@ function Invoke-Job($job) {
     $out = if ($fix -or $tool) { Join-Path $dir 'fixed.pdf' } else { $null }
     $mutators = @()
     $applied = @()
+    $flatten = $false
     if ($fix -and $job.fixes) { $applied = @(Find-StockLists @($job.fixes)) }
     if ($fix) { if ($applied.Count) { $mutators += @($applied | ForEach-Object { $_.path }) } else { $mutators += $cfg.actionList } }
     if ($tool -and $job.tool -eq 'indd') {
@@ -639,6 +667,9 @@ function Invoke-Job($job) {
       Send-Result $job.id 'ok' '' $files $fields
       Write-Log "job $($job.id) separations: $i plates"
       return
+    } elseif ($tool -and $job.tool -eq 'flatten') {
+      # F-2301: transparency flattened by the CLI, then checked against the profile like any tool's copy.
+      $flatten = $true
     } elseif ($tool) {
       # The tool's action lists (config "tools", one array per tool name). A tool that isn't set up here is an error,
       # so the customer is told rather than given an unchanged copy.
@@ -651,7 +682,7 @@ function Invoke-Job($job) {
       $mutators += $lists
     }
     $mutators += $cfg.profile
-    $code = Invoke-PitStop $in $out $report $mutators $task
+    $code = Invoke-PitStop $in $out $report $mutators $task -Flatten:$flatten
     if ($code -ne 0) {
       $err = (Get-Content (Join-Path $dir 'stderr.txt') -ErrorAction SilentlyContinue | Where-Object { $_ } | Select-Object -Last 1)
       Send-Result $job.id 'error' "PitStop could not process the file ($code): $err" @{}
