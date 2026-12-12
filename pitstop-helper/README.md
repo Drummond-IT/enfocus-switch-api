@@ -69,6 +69,19 @@ The helper always reports tool `flatten` (F-2301), which needs only the CLI: the
 (raster/vector balance 75, vectors 1200 ppi, gradients 300 ppi; config `flatten` changes them) and the copy is checked
 against the profile. Config `"noFlatten": true` stops offering it.
 
+Also needing only the CLI (each with a config switch to stop offering it):
+
+- `jpeg` (F-2304, `noJpeg`): proof pictures, JPEG, RGB, cut at the trim, 1600 px wide (`jpegWidth`), first 12 pages,
+  posted as `picture1`..`picture12`. The file isn't changed or checked again.
+- `tiff` (F-2306, `noTiff`): a TIFF the customer sent is made into a PDF (CLI `InputImage`, size from the image's own
+  resolution) and checked in the same run.
+- `gwg` (F-2305): the file checked against the Ghent Workgroup sheetfed CMYK profile instead of ours. Offered only when
+  the profile is found: config `gwgProfile` (full path), else the newest `GWG…Sheet…CMYK` `.ppp` under PitStop Server's
+  `Resources\PDF Profiles` (config `stockProfiles`). Read only.
+
+Every check, fix and tool run also writes PitStop's PDF report (F-2303), posted as `reportpdf` (config
+`reportTemplate` for a custom report template; `"noReportPdf": true` turns it off).
+
 The portal offers a tool only after the helper reports it. The lists are PitStop Server's stock lists, named by path
 (read only), or new lists kept in the helper's own `tools` folder; existing PitStop resources are never changed.
 
