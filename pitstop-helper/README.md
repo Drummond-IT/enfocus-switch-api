@@ -73,8 +73,9 @@ Also needing only the CLI (each with a config switch to stop offering it):
 
 - `jpeg` (F-2304, `noJpeg`): proof pictures, JPEG, RGB, cut at the trim, 1600 px wide (`jpegWidth`), first 12 pages,
   posted as `picture1`..`picture12`. The file isn't changed or checked again.
-- `tiff` (F-2306, `noTiff`): a TIFF the customer sent is made into a PDF (CLI `InputImage`, size from the image's own
-  resolution) and checked in the same run.
+- `tiff` (F-2306, `noTiff`): a TIFF the customer sent is made into a PDF by the helper (Windows' image reader, every
+  page up to 100, CMYK kept as CMYK, gray as gray, else RGB; size from the image's own resolution, 96 dpi when none;
+  ICC profiles and alpha dropped), then checked like any PDF. PitStop's own image input refuses TIFF (library error 3035).
 - `gwg` (F-2305): the file checked against the Ghent Workgroup sheetfed CMYK profile instead of ours. Offered only when
   the profile is found: config `gwgProfile` (full path), else the newest `GWG…Sheet…CMYK` `.ppp` under PitStop Server's
   `Resources\PDF Profiles` (config `stockProfiles`). Read only.
