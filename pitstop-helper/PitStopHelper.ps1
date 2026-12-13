@@ -150,6 +150,7 @@ if ($InstallLive) {
   # A copy already running still holds the old secret (read once at start), and Start-ScheduledTask does nothing to a
   # running task: stop it first so the new secret.bin is read.
   Stop-ScheduledTask -TaskName $liveTask -ErrorAction SilentlyContinue
+  foreach ($w in 1..15) { $st = Get-ScheduledTask -TaskName $liveTask -ErrorAction SilentlyContinue; if (-not $st -or $st.State -ne 'Running') { break }; Start-Sleep 1 }
   Register-ScheduledTask -TaskName $liveTask -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
   Start-ScheduledTask -TaskName $liveTask
   Start-Sleep 8
@@ -159,6 +160,23 @@ if ($InstallLive) {
 }
 $inddProgId = if ($cfg.indesignProgId) { $cfg.indesignProgId } else { 'InDesign.Application' }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+# Council 12-13: every PitStop CLI and Ghostscript run has a time limit (config "runMinutes", default 20). A run that
+# hangs on a bad file is ended with its child processes, and the job gets an error instead of holding the helper.
+$script:runMinutes = if ($cfg.runMinutes) { [int]$cfg.runMinutes } else { 20 }
+function Invoke-Native([string]$exe, [string[]]$argList, [string]$stderr, [string]$stdout = $null) {
+  $sp = @{ FilePath = $exe; ArgumentList = $argList; PassThru = $true; NoNewWindow = $true; RedirectStandardError = $stderr }
+  if ($stdout) { $sp.RedirectStandardOutput = $stdout }
+  $p = Start-Process @sp
+  $null = $p.Handle   # keeps ExitCode readable after the process ends
+  if (-not $p.WaitForExit($script:runMinutes * 60000)) {
+    & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+    Write-Log "$(Split-Path $exe -Leaf) ran over $($script:runMinutes) minutes and was stopped"
+    return -999
+  }
+  $p.WaitForExit()
+  return $p.ExitCode
+}
 
 function Write-Log($msg) {
   $line = "{0:u} {1}" -f (Get-Date).ToUniversalTime(), $msg
@@ -210,25 +228,57 @@ if (-not $InDesign) {
 }
 
 if ($SelfUpdate) {
-  $new = $client.GetStringAsync("$portal/api/pitstop/helper-script").Result
-  if ($new.Length -lt 2000 -or $new -notmatch '# PitStop helper for Drummond One') { throw 'The portal did not send the helper script.' }
+  # Council 12-13: a script is written only when it parses with no errors, and each copy takes its script from its OWN
+  # portal with its own secret: the test copy from the test site, the live copy from the live site. So a broken or
+  # unfinished script on the test site can never reach the live helper.
+  function Get-CheckedScript($http, [string]$from) {
+    $text = $http.GetStringAsync("$from/api/pitstop/helper-script").GetAwaiter().GetResult()
+    if ($text.Length -lt 2000 -or $text -notmatch '# PitStop helper for Drummond One') { throw "$from did not send the helper script." }
+    $errs = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs)
+    if ($errs -and $errs.Count) { throw "The script from $from has $($errs.Count) syntax errors (first: $($errs[0].Message)); nothing was changed." }
+    $text
+  }
+  $new = Get-CheckedScript $client $portal
   $me = $PSCommandPath
   Copy-Item -Force $me "$me.before-update"
   [IO.File]::WriteAllText($me, $new, (New-Object Text.UTF8Encoding $false))
-  # D631 a: the live copy runs the same script, so the test copy's update refreshes it too.
+  Write-Log "helper updated from $portal ($($new.Length) characters)"
+  # D631 a: the live copy, from the live site.
   $liveCopy = Join-Path $liveDir 'PitStopHelper.ps1'
   if ($root -ne $liveDir -and (Test-Path -LiteralPath $liveDir)) {
-    if (Test-LiveFolder $liveDir) {
-      Copy-Item -Force $liveCopy "$liveCopy.before-update"
-      [IO.File]::WriteAllText($liveCopy, $new, (New-Object Text.UTF8Encoding $false))
-    } else {
+    if (-not (Test-LiveFolder $liveDir)) {
       Write-Log "live helper folder is not as set up; live copy not updated"
       "The live folder $liveDir is not as set up, so the live copy was not updated. Run -InstallLive again."
+    } else {
+      try {
+        $liveCfg = Get-Content -Raw (Join-Path $liveDir 'config.json') | ConvertFrom-Json
+        $livePortal = ([string]$liveCfg.portalUrl).TrimEnd('/')
+        if ($livePortal -notmatch '^https://') { throw 'the live config has no https portal' }
+        Add-Type -AssemblyName System.Security
+        $liveKey = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes((Join-Path $liveDir 'secret.bin')), $null, 'LocalMachine'))
+        $liveHttp = New-Object System.Net.Http.HttpClient
+        $liveHttp.Timeout = [TimeSpan]::FromMinutes(2)
+        $liveHttp.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $liveKey)
+        $liveKey = $null
+        $liveNew = Get-CheckedScript $liveHttp $livePortal
+        if (Test-Path -LiteralPath $liveCopy) { Copy-Item -Force $liveCopy "$liveCopy.before-update" }
+        [IO.File]::WriteAllText($liveCopy, $liveNew, (New-Object Text.UTF8Encoding $false))
+        Write-Log "live helper updated from $livePortal ($($liveNew.Length) characters)"
+      } catch {
+        Write-Log "live copy not updated: $($_.Exception.Message)"
+        "The live copy was not updated: $($_.Exception.Message)"
+      }
     }
   }
-  Write-Log "helper updated from the portal ($($new.Length) characters); restarting the task"
+  # Stop each task, wait for it to stop, then start it, so the new script is read. One failing doesn't stop the rest.
   foreach ($t in 'Drummond PitStop helper', $liveTask, 'Drummond InDesign export') {
-    if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName $t }
+    try {
+      if (-not (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue)) { continue }
+      Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+      foreach ($w in 1..15) { if ((Get-ScheduledTask -TaskName $t).State -ne 'Running') { break }; Start-Sleep 1 }
+      if ((Get-ScheduledTask -TaskName $t).State -ne 'Disabled') { Start-ScheduledTask -TaskName $t }
+    } catch { Write-Log "restart of $t failed: $($_.Exception.Message)" }
   }
   "Updated. The old copy is $me.before-update"
   return
@@ -653,9 +703,7 @@ function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [s
   # config (without it: "Image type is not supported", library error 3035).
   $cliArgs = @('-config', "`"$cfgFile`"")
   if ($Image) { $cliArgs += '-imageInput' }
-  $p = Start-Process -FilePath $cfg.cli -ArgumentList $cliArgs -Wait -PassThru -NoNewWindow `
-    -RedirectStandardError (Join-Path (Split-Path $in) 'stderr.txt') -RedirectStandardOutput (Join-Path (Split-Path $in) 'stdout.txt')
-  return $p.ExitCode
+  return (Invoke-Native $cfg.cli $cliArgs (Join-Path (Split-Path $in) 'stderr.txt') (Join-Path (Split-Path $in) 'stdout.txt'))
 }
 
 # Page previews, PNG, 800 px wide, showing the bleed box, via the CLI's PDF-to-image task. Checking and rendering can't
@@ -683,9 +731,8 @@ function Get-Previews($pdf, $dir) {
 "@
   $cfgFile = Join-Path $dir 'preview.xml'
   [IO.File]::WriteAllText($cfgFile, $xml, (New-Object Text.UTF8Encoding $false))
-  $p = Start-Process -FilePath $cfg.cli -ArgumentList @('-config', "`"$cfgFile`"") -Wait -PassThru -NoNewWindow `
-    -RedirectStandardError (Join-Path $dir 'preview-stderr.txt') -RedirectStandardOutput (Join-Path $dir 'preview-stdout.txt')
-  if ($p.ExitCode -ne 0) { return @() }
+  $code = Invoke-Native $cfg.cli @('-config', "`"$cfgFile`"") (Join-Path $dir 'preview-stderr.txt') (Join-Path $dir 'preview-stdout.txt')
+  if ($code -ne 0) { return @() }
   Get-ChildItem $dir -Filter 'preview_*.png' | Sort-Object { [int]($_.BaseName -replace '\D', '') }
 }
 
@@ -715,9 +762,8 @@ function Get-ProofImages($pdf, $dir) {
 "@
   $cfgFile = Join-Path $dir 'proof.xml'
   [IO.File]::WriteAllText($cfgFile, $xml, (New-Object Text.UTF8Encoding $false))
-  $p = Start-Process -FilePath $cfg.cli -ArgumentList @('-config', "`"$cfgFile`"") -Wait -PassThru -NoNewWindow `
-    -RedirectStandardError (Join-Path $dir 'proof-stderr.txt') -RedirectStandardOutput (Join-Path $dir 'proof-stdout.txt')
-  if ($p.ExitCode -ne 0) { Write-Log "proof pictures failed: $($p.ExitCode)"; return @() }
+  $code = Invoke-Native $cfg.cli @('-config', "`"$cfgFile`"") (Join-Path $dir 'proof-stderr.txt') (Join-Path $dir 'proof-stdout.txt')
+  if ($code -ne 0) { Write-Log "proof pictures failed: $code"; return @() }
   @(Get-ChildItem $dir -Filter 'proof_*.jpg' | Sort-Object { [int]($_.BaseName -replace '\D', '') } | Select-Object -First 12)
 }
 
@@ -860,8 +906,20 @@ function Send-Result($id, $status, $message, $files, $fields = @{}) {
     $c = New-Object System.Net.Http.ByteArrayContent (,[IO.File]::ReadAllBytes($path))
     $form.Add($c, $k, (Split-Path $path -Leaf))
   }
-  $r = $client.PostAsync("$portal/api/pitstop/result?id=$([Uri]::EscapeDataString($id))", $form).Result
-  if (-not $r.IsSuccessStatusCode) { throw "result for $id not accepted ($([int]$r.StatusCode))" }
+  # Council 12-13: a network blip or a portal 5xx after a long run shouldn't lose the result: up to 3 tries, 10 and
+  # 30 seconds apart. A 4xx (the claim is gone, or the body is refused) isn't retried.
+  $url = "$portal/api/pitstop/result?id=$([Uri]::EscapeDataString($id))"
+  try {
+    foreach ($try in 1..3) {
+      $code = 0; $why = ''
+      try { $r = $client.PostAsync($url, $form).GetAwaiter().GetResult(); $code = [int]$r.StatusCode; $r.Dispose() } catch { $why = $_.Exception.Message }
+      if ($code -ge 200 -and $code -lt 300) { return }
+      if ($code -ge 400 -and $code -lt 500) { throw "result for $id not accepted ($code)" }
+      Write-Log "result for $id try $try failed: $(if ($code) { $code } else { $why })"
+      if ($try -lt 3) { Start-Sleep -Seconds (@(10, 30)[$try - 1]) }
+    }
+    throw "result for $id not accepted after 3 tries"
+  } finally { $form.Dispose() }
 }
 
 # F-1552: a fix job may name PitStop Server's own action lists to run ("fixes", in order). Each is found by file name in
@@ -884,7 +942,16 @@ function Find-StockLists([string[]]$names) {
 }
 
 function Invoke-Job($job) {
-  $dir = Join-Path $work ($job.id -replace '[^\w.-]', '_')
+  # Council 12-13: the job id names a folder that is deleted afterwards, and the file URL gets the helper's secret, so
+  # both are checked: an id of letters, digits, _ and - only, and a file on this helper's own portal over HTTPS.
+  $jid = [string]$job.id
+  if ($jid -notmatch '^[A-Za-z0-9_-]{1,64}$') { Write-Log "job refused: bad id"; return }
+  if (-not ([string]$job.file).StartsWith("$portal/api/pitstop/file", [StringComparison]::OrdinalIgnoreCase) -or $portal -notmatch '^https://') {
+    Write-Log "job $jid refused: file is not on $portal"
+    try { Send-Result $jid 'error' "We couldn't fetch this file. Prepress will take a look." @{} } catch {}
+    return
+  }
+  $dir = Join-Path $work $jid
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   try {
     $in = Join-Path $dir 'input.pdf'
@@ -911,10 +978,10 @@ function Invoke-Job($job) {
       # F-1505: the file is EPS or PostScript: Ghostscript makes the PDF, which is then checked like any PDF.
       $src = Join-Path $dir 'input.src'
       Move-Item -Force $in $src
-      $gs = Start-Process -FilePath $cfg.ghostscript -ArgumentList @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dQUIET', '-sDEVICE=pdfwrite', '-dEPSCrop', '-dPDFSETTINGS=/prepress', "-sOutputFile=`"$in`"", "`"$src`"") -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $dir 'gs-stderr.txt')
-      if ($gs.ExitCode -ne 0 -or -not (Test-Path $in)) {
+      $gsCode = Invoke-Native $cfg.ghostscript @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dQUIET', '-sDEVICE=pdfwrite', '-dEPSCrop', '-dPDFSETTINGS=/prepress', "-sOutputFile=`"$in`"", "`"$src`"") (Join-Path $dir 'gs-stderr.txt')
+      if ($gsCode -ne 0 -or -not (Test-Path $in)) {
         Send-Result $job.id 'error' "We couldn't turn this file into a PDF. Prepress will take a look." @{}
-        Write-Log "job $($job.id) ghostscript failed: $($gs.ExitCode)"
+        Write-Log "job $($job.id) ghostscript failed: $gsCode"
         return
       }
     } elseif ($tool -and $job.tool -eq 'seps') {
@@ -922,11 +989,11 @@ function Invoke-Job($job) {
       # full ink), PackBits-compressed, at 36 dpi, for the first 6 pages; the portal draws them and adds them up in the browser.
       # The file isn't changed and isn't preflighted again.
       $sepArgs = @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dQUIET', '-sDEVICE=tiffsep', '-r36', '-sCompression=pack', '-dFirstPage=1', '-dLastPage=6', "-sOutputFile=`"$(Join-Path $dir 'sep%03d.tif')`"", "`"$in`"")
-      $gs = Start-Process -FilePath $cfg.ghostscript -ArgumentList $sepArgs -NoNewWindow -Wait -PassThru -RedirectStandardError (Join-Path $dir 'gs-stderr.txt')
+      $gsCode = Invoke-Native $cfg.ghostscript $sepArgs (Join-Path $dir 'gs-stderr.txt')
       $plates = @(Get-ChildItem -LiteralPath $dir -File -Filter 'sep*.tif' | Where-Object { $_.Name -match '^sep\d{3}\(.+\)\.tif$' } | Sort-Object Name | Select-Object -First 48)
-      if ($gs.ExitCode -ne 0 -or -not $plates.Count) {
+      if ($gsCode -ne 0 -or -not $plates.Count) {
         Send-Result $job.id 'error' "We couldn't read this file's separations. Prepress will take a look." @{}
-        Write-Log "job $($job.id) separations failed: $($gs.ExitCode)"
+        Write-Log "job $($job.id) separations failed: $gsCode"
         return
       }
       $files = @{}
@@ -974,7 +1041,7 @@ function Invoke-Job($job) {
       # so the customer is told rather than given an unchanged copy.
       $lists = if ($cfg.tools) { $cfg.tools.($job.tool) } else { $null }
       if (-not $lists) {
-        Send-Result $job.id 'error' "The $($job.tool) tool has no action lists on the PitStop server yet." @{}
+        Send-Result $job.id 'error' "That tool isn't set up yet. Prepress will take a look." @{}
         Write-Log "job $($job.id) tool $($job.tool) has no action lists"
         return
       }
@@ -985,7 +1052,9 @@ function Invoke-Job($job) {
     $code = Invoke-PitStop $in $out $report $mutators $task -Flatten:$flatten -reportPdf $repPdf -Image:$image
     if ($code -ne 0) {
       $err = (Get-Content (Join-Path $dir 'stderr.txt') -ErrorAction SilentlyContinue | Where-Object { $_ } | Select-Object -Last 1)
-      Send-Result $job.id 'error' "PitStop could not process the file ($code): $err" @{}
+      # Council 12-13: the customer sees plain words; the code and the CLI's own message stay in the log.
+      $msg = if ($code -eq -999) { "This file took too long to check. Prepress will take a look." } else { "We couldn't check this file automatically. Prepress will take a look." }
+      Send-Result $job.id 'error' $msg @{}
       Write-Log "job $($job.id) failed: $code $err"
       return
     }
@@ -1000,7 +1069,7 @@ function Invoke-Job($job) {
     if ($fix -or $tool) { $files.fixed = $out }
     $pngs = @(Get-Previews $(if ($fix -or $tool) { $out } else { $in }) $dir)
     $i = 0
-    foreach ($p in ($pngs | Select-Object -First ([int]$cfg.maxPreviews))) { $i++; $files["preview$i"] = $p.FullName }
+    foreach ($p in ($pngs | Select-Object -First $(if ([int]$cfg.maxPreviews -gt 0) { [int]$cfg.maxPreviews } else { 4 }))) { $i++; $files["preview$i"] = $p.FullName }
     $fields = @{}
     if ($applied.Count) { $fields.applied = (@($applied | ForEach-Object { $_.name }) -join '|') }
     try { if ($pngs.Count) { $fields.pages = Get-PageColors $pngs } } catch { Write-Log "job $($job.id) page read: $($_.Exception.Message)" }
@@ -1057,6 +1126,9 @@ if ($InDesign) {
 }
 
 Write-Log "helper started, portal $portal"
+# Council 12-13: a job cut short (the task stopped mid-run) leaves its work folder behind; none is in use at start.
+Get-ChildItem -LiteralPath $work -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Za-z0-9_-]{1,64}$' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+$pollSeconds = if ([int]$cfg.pollSeconds -gt 0) { [int]$cfg.pollSeconds } else { 15 }
 do {
   try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
   # One InDesign job, on its own lane, while the exporter is alive; then always one ordinary job, so an
@@ -1079,5 +1151,5 @@ do {
     }
   } catch { Write-Log "poll error: $($_.Exception.Message)" }
   if ($busy) { continue }
-  if (-not $Once) { Start-Sleep -Seconds ([int]$cfg.pollSeconds) }
+  if (-not $Once) { Start-Sleep -Seconds $pollSeconds }
 } while (-not $Once)
