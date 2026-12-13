@@ -176,4 +176,6 @@ It copies the script and `config.json` to `C:\ProgramData\DrummondPitStopHelperL
 shown, stored with machine DPAPI), and adds the task `Drummond PitStop helper (live)` (SYSTEM, at startup, restarts on
 failure). The live copy has its own secret, work folder and log, and uses the test helper's `D1-Library`. InDesign jobs
 stay with the test helper (`indesignUser` is left out). `-SelfUpdate` on the test copy also updates the live copy and
-restarts both tasks. Remove: `schtasks /Delete /TN "Drummond PitStop helper (live)" /F`, then delete the folder.
+restarts both tasks. The live folder is used only while it is owned by SYSTEM or Administrators with a protected
+list naming no one else; otherwise `-InstallLive` moves it aside and makes a new one, and `-SelfUpdate` leaves the live
+copy alone (`Test-LiveFolder.ps1` checks this on Windows). Remove: `schtasks /Delete /TN "Drummond PitStop helper (live)" /F`, then delete the folder.

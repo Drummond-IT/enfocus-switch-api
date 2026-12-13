@@ -64,11 +64,44 @@ if ($InDesign) {
 }
 $liveDir = Join-Path $env:ProgramData 'DrummondPitStopHelperLive'
 $liveTask = 'Drummond PitStop helper (live)'
+# The live helper's folder holds its secret and the script its SYSTEM task runs, so it is trusted only when it is a
+# real folder (not a link), owned by SYSTEM or Administrators, with a protected list naming no one else. A folder that
+# isn't (someone made it first) is moved aside and a new one made with its permissions in the same call.
+function Test-LiveFolder([string]$p) {
+  if (-not (Test-Path -LiteralPath $p -PathType Container)) { return $false }
+  if ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+  $a = Get-Acl -LiteralPath $p
+  if (-not $a.AreAccessRulesProtected) { return $false }
+  if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544') { return $false }
+  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($r.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544') { return $false }
+  }
+  return $true
+}
+function New-LiveFolder([string]$p) {
+  if (Test-Path -LiteralPath $p) {
+    if (Test-LiveFolder $p) { return }
+    $aside = "$p.untrusted-$((Get-Date).ToString('yyyyMMddHHmmss'))"
+    [IO.Directory]::Move($p, $aside)
+    "The live folder was not as set up; moved aside to $aside"
+  }
+  $s = New-Object Security.AccessControl.DirectorySecurity
+  $s.SetAccessRuleProtection($true, $false)
+  $s.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+  $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+  $none = [Security.AccessControl.PropagationFlags]::None
+  $full = [Security.AccessControl.FileSystemRights]::FullControl
+  $allow = [Security.AccessControl.AccessControlType]::Allow
+  foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+    $id = New-Object Security.Principal.SecurityIdentifier $sid
+    $s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $id, $full, $inh, $none, $allow))
+  }
+  [void][IO.Directory]::CreateDirectory($p, $s)
+  if (-not (Test-LiveFolder $p)) { throw "The live folder $p is not ours; nothing was installed." }
+}
 if ($InstallLive) {
   if ($InDesign -or $root -eq $liveDir) { throw 'Run -InstallLive from the test helper''s copy.' }
-  New-Item -ItemType Directory -Force $liveDir | Out-Null
-  # Only SYSTEM and Administrators may read the live helper's folder, set before the secret is written.
-  icacls $liveDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+  New-LiveFolder $liveDir
   Copy-Item -Force $PSCommandPath (Join-Path $liveDir 'PitStopHelper.ps1')
   $live = Get-Content -Raw $ConfigPath | ConvertFrom-Json
   $live.portalUrl = $LivePortalUrl.TrimEnd('/')
@@ -82,6 +115,7 @@ if ($InstallLive) {
   $enc = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($plain), $null, 'LocalMachine')
   [IO.File]::WriteAllBytes((Join-Path $liveDir 'secret.bin'), $enc)
   $plain = $null
+  if (-not (Test-LiveFolder $liveDir)) { throw "The live folder $liveDir changed during setup; the task was not added." }
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$liveDir\PitStopHelper.ps1`" -ConfigPath `"$liveDir\config.json`""
   $trigger = New-ScheduledTaskTrigger -AtStartup
   $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
@@ -152,9 +186,14 @@ if ($SelfUpdate) {
   [IO.File]::WriteAllText($me, $new, (New-Object Text.UTF8Encoding $false))
   # D631 a: the live copy runs the same script, so the test copy's update refreshes it too.
   $liveCopy = Join-Path $liveDir 'PitStopHelper.ps1'
-  if ($root -ne $liveDir -and (Test-Path $liveCopy)) {
-    Copy-Item -Force $liveCopy "$liveCopy.before-update"
-    [IO.File]::WriteAllText($liveCopy, $new, (New-Object Text.UTF8Encoding $false))
+  if ($root -ne $liveDir -and (Test-Path -LiteralPath $liveDir)) {
+    if (Test-LiveFolder $liveDir) {
+      Copy-Item -Force $liveCopy "$liveCopy.before-update"
+      [IO.File]::WriteAllText($liveCopy, $new, (New-Object Text.UTF8Encoding $false))
+    } else {
+      Write-Log "live helper folder is not as set up; live copy not updated"
+      "The live folder $liveDir is not as set up, so the live copy was not updated. Run -InstallLive again."
+    }
   }
   Write-Log "helper updated from the portal ($($new.Length) characters); restarting the task"
   foreach ($t in 'Drummond PitStop helper', $liveTask, 'Drummond InDesign export') {
