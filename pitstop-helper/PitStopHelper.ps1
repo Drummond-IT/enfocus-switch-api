@@ -147,6 +147,9 @@ if ($InstallLive) {
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$liveDir\PitStopHelper.ps1`" -ConfigPath `"$liveDir\config.json`""
   $trigger = New-ScheduledTaskTrigger -AtStartup
   $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+  # A copy already running still holds the old secret (read once at start), and Start-ScheduledTask does nothing to a
+  # running task: stop it first so the new secret.bin is read.
+  Stop-ScheduledTask -TaskName $liveTask -ErrorAction SilentlyContinue
   Register-ScheduledTask -TaskName $liveTask -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
   Start-ScheduledTask -TaskName $liveTask
   Start-Sleep 8
