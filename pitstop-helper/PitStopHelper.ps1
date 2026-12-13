@@ -27,12 +27,20 @@
 #   through C:\ProgramData\DrummondInDesignExport (in\<id>, out\<id>). The exporter opens the InDesign file from the
 #   package with desktop InDesign and exports PDF/X-4 (config "indesignPreset", default [PDF/X-4:2008]); the PitStop
 #   helper then checks the PDF like any other. The exporter's user may write only in that folder, never in the helper's.
+# Live (D631 a): in an elevated PowerShell, PitStopHelper.ps1 -InstallLive copies this script and config.json to
+#   C:\ProgramData\DrummondPitStopHelperLive with portalUrl https://app.drummond.com, asks for the live portal secret
+#   (typed, not shown), and adds the task "Drummond PitStop helper (live)" (SYSTEM, at startup, restarts on failure).
+#   The live copy has its own secret, work folder and log, and shares the D1-Library. InDesign jobs stay with the test
+#   helper (one exporter, one hand-off folder). -SelfUpdate on the test copy updates the live copy too.
 
 param(
   [string]$ConfigPath = "$env:ProgramData\DrummondPitStopHelper\config.json",
   [switch]$Once,
   [switch]$SelfUpdate,
-  [switch]$InDesign
+  [switch]$InDesign,
+  # D631 a: -InstallLive sets up a second helper beside this one for the live site (see below).
+  [switch]$InstallLive,
+  [string]$LivePortalUrl = 'https://app.drummond.com'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,6 +61,36 @@ if ($InDesign) {
   $root = Split-Path $ConfigPath
   $work = Join-Path $root 'work'
   $log = Join-Path $root 'helper.log'
+}
+$liveDir = Join-Path $env:ProgramData 'DrummondPitStopHelperLive'
+$liveTask = 'Drummond PitStop helper (live)'
+if ($InstallLive) {
+  if ($InDesign -or $root -eq $liveDir) { throw 'Run -InstallLive from the test helper''s copy.' }
+  New-Item -ItemType Directory -Force $liveDir | Out-Null
+  # Only SYSTEM and Administrators may read the live helper's folder, set before the secret is written.
+  icacls $liveDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+  Copy-Item -Force $PSCommandPath (Join-Path $liveDir 'PitStopHelper.ps1')
+  $live = Get-Content -Raw $ConfigPath | ConvertFrom-Json
+  $live.portalUrl = $LivePortalUrl.TrimEnd('/')
+  if (-not $live.library) { $live | Add-Member -NotePropertyName library -NotePropertyValue (Join-Path $root 'D1-Library') }
+  $live.PSObject.Properties.Remove('indesignUser')
+  $live | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $liveDir 'config.json')
+  $ss = Read-Host -AsSecureString 'Live portal secret for the PitStop helper'
+  $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss))
+  if ($plain.Length -lt 32) { throw 'That secret is too short.' }
+  Add-Type -AssemblyName System.Security
+  $enc = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($plain), $null, 'LocalMachine')
+  [IO.File]::WriteAllBytes((Join-Path $liveDir 'secret.bin'), $enc)
+  $plain = $null
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$liveDir\PitStopHelper.ps1`" -ConfigPath `"$liveDir\config.json`""
+  $trigger = New-ScheduledTaskTrigger -AtStartup
+  $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
+  Register-ScheduledTask -TaskName $liveTask -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+  Start-ScheduledTask -TaskName $liveTask
+  Start-Sleep 8
+  "Live helper installed. Task state: $((Get-ScheduledTask -TaskName $liveTask).State). Log: $liveDir\helper.log"
+  Get-Content (Join-Path $liveDir 'helper.log') -ErrorAction SilentlyContinue | Select-Object -Last 5
+  return
 }
 $inddProgId = if ($cfg.indesignProgId) { $cfg.indesignProgId } else { 'InDesign.Application' }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -112,8 +150,14 @@ if ($SelfUpdate) {
   $me = $PSCommandPath
   Copy-Item -Force $me "$me.before-update"
   [IO.File]::WriteAllText($me, $new, (New-Object Text.UTF8Encoding $false))
+  # D631 a: the live copy runs the same script, so the test copy's update refreshes it too.
+  $liveCopy = Join-Path $liveDir 'PitStopHelper.ps1'
+  if ($root -ne $liveDir -and (Test-Path $liveCopy)) {
+    Copy-Item -Force $liveCopy "$liveCopy.before-update"
+    [IO.File]::WriteAllText($liveCopy, $new, (New-Object Text.UTF8Encoding $false))
+  }
   Write-Log "helper updated from the portal ($($new.Length) characters); restarting the task"
-  foreach ($t in 'Drummond PitStop helper', 'Drummond InDesign export') {
+  foreach ($t in 'Drummond PitStop helper', $liveTask, 'Drummond InDesign export') {
     if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Start-ScheduledTask -TaskName $t }
   }
   "Updated. The old copy is $me.before-update"
