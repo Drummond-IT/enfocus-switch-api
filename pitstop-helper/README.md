@@ -172,8 +172,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\DrummondPitSt
 ```
 
 It copies the script and `config.json` to `C:\ProgramData\DrummondPitStopHelperLive` with `portalUrl`
-`https://app.drummond.com`, asks for the live portal secret (the live Worker's `PITSTOP_HELPER_SECRET`, typed, not
-shown, stored with machine DPAPI), and adds the task `Drummond PitStop helper (live)` (SYSTEM, at startup, restarts on
+`https://app.drummond.com`, makes its own live key and pairs it with the live site (`POST /api/pitstop/enroll`; the site keeps
+only its hash and shows a pairing code here, which Chris approves; nothing is copied or typed; `-TypeLiveSecret` asks for
+the live Worker's `PITSTOP_HELPER_SECRET` instead), stores the key with machine DPAPI, and adds the task `Drummond PitStop helper (live)` (SYSTEM, at startup, restarts on
 failure). The live copy has its own secret, work folder and log, and uses the test helper's `D1-Library`. InDesign jobs
 stay with the test helper (`indesignUser` is left out). `-SelfUpdate` on the test copy also updates the live copy and
 restarts both tasks. The live folder is used only while it is owned by SYSTEM or Administrators with a protected

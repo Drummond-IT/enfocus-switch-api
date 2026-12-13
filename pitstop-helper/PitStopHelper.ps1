@@ -40,6 +40,7 @@ param(
   [switch]$InDesign,
   # D631 a: -InstallLive sets up a second helper beside this one for the live site (see below).
   [switch]$InstallLive,
+  [switch]$TypeLiveSecret,
   [string]$LivePortalUrl = 'https://app.drummond.com'
 )
 
@@ -108,10 +109,37 @@ if ($InstallLive) {
   if (-not $live.library) { $live | Add-Member -NotePropertyName library -NotePropertyValue (Join-Path $root 'D1-Library') }
   $live.PSObject.Properties.Remove('indesignUser')
   $live | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $liveDir 'config.json')
-  $ss = Read-Host -AsSecureString 'Live portal secret for the PitStop helper'
-  $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss))
-  if ($plain.Length -lt 32) { throw 'That secret is too short.' }
+  # The live key is made here and paired with the live site (POST /api/pitstop/enroll): the site keeps only its hash and
+  # answers with a pairing code, shown below, which Chris approves. Nothing is copied or typed. -TypeLiveSecret asks for
+  # the live Worker's PITSTOP_HELPER_SECRET instead.
   Add-Type -AssemblyName System.Security
+  if ($TypeLiveSecret) {
+    $ss = Read-Host -AsSecureString 'Live portal secret for the PitStop helper'
+    $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss))
+  } else {
+    $rb = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rb)
+    $plain = -join ($rb | ForEach-Object { $_.ToString('x2') })
+    $hc = New-Object System.Net.Http.HttpClient
+    $body = New-Object System.Net.Http.StringContent((@{ key = $plain } | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json')
+    $er = $hc.PostAsync("$($live.portalUrl)/api/pitstop/enroll", $body).Result
+    if (-not $er.IsSuccessStatusCode) { throw "The live site would not pair ($([int]$er.StatusCode)): $($er.Content.ReadAsStringAsync().Result)" }
+    $code = ($er.Content.ReadAsStringAsync().Result | ConvertFrom-Json).code
+    ''
+    "Pairing code: $code"
+    'Waiting for approval (up to 30 minutes)...'
+    $hc.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $plain)
+    $until = (Get-Date).AddMinutes(30)
+    $ok = $false
+    while ((Get-Date) -lt $until) {
+      Start-Sleep 10
+      $pr = $hc.GetAsync("$($live.portalUrl)/api/pitstop/helper-script").Result
+      if ($pr.IsSuccessStatusCode) { $ok = $true; break }
+    }
+    if (-not $ok) { throw "Pairing code $code was not approved in 30 minutes; nothing was saved. Run -InstallLive again." }
+    'Approved.'
+  }
+  if ($plain.Length -lt 32) { throw 'That secret is too short.' }
   $enc = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($plain), $null, 'LocalMachine')
   [IO.File]::WriteAllBytes((Join-Path $liveDir 'secret.bin'), $enc)
   $plain = $null
