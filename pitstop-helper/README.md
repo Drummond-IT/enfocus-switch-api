@@ -162,3 +162,20 @@ Everything lives in `C:\ProgramData\DrummondPitStopHelper` (SYSTEM and Administr
 - The JSON report has `preflightReport.errors.preflightReportItem[].message`, which `summariseReport()` reads as it is.
 - Checking and rendering images in one CLI run fails with error 103, so previews are a second run.
 - switch03 reaches the test portal over HTTPS.
+
+## Live helper (D631 a)
+
+A second helper serves the live site (app.drummond.com) beside the test one. In an elevated PowerShell on switch03:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\DrummondPitStopHelper\PitStopHelper.ps1 -InstallLive
+```
+
+It copies the script and `config.json` to `C:\ProgramData\DrummondPitStopHelperLive` with `portalUrl`
+`https://app.drummond.com`, asks for the live portal secret (the live Worker's `PITSTOP_HELPER_SECRET`, typed, not
+shown, stored with machine DPAPI), and adds the task `Drummond PitStop helper (live)` (SYSTEM, at startup, restarts on
+failure). The live copy has its own secret, work folder and log, and uses the test helper's `D1-Library`. InDesign jobs
+stay with the test helper (`indesignUser` is left out). `-SelfUpdate` on the test copy also updates the live copy and
+restarts both tasks. The live folder is used only while it is owned by SYSTEM or Administrators with a protected
+list naming no one else; otherwise `-InstallLive` moves it aside and makes a new one, and `-SelfUpdate` leaves the live
+copy alone (`Test-LiveFolder.ps1` checks this on Windows). Remove: `schtasks /Delete /TN "Drummond PitStop helper (live)" /F`, then delete the folder.
