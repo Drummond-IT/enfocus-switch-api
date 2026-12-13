@@ -503,8 +503,8 @@ function Get-FlattenXml {
 # One CLI run: a config XML with the mutators in order (action list first, then the preflight profile), the JSON
 # report, and the output PDF for fix jobs. Returns the CLI exit code; preflight findings never make it nonzero.
 # With -Flatten the file is flattened first (F-2301), then the mutators run.
-# F-2303: with $reportPdf the run also writes PitStop's PDF report there. F-2306: with -Image the input is a TIFF (or
-# another image), made into a PDF by the same run, at the size its own resolution gives.
+# F-2303: with $reportPdf the run also writes PitStop's PDF report there. With -Image the input is a PNG or JPEG, made
+# into a PDF by the same run (PitStop refuses TIFF there; the tiff tool makes its own PDF first).
 function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [switch]$Flatten, $reportPdf = $null, [switch]$Image) {
   $m = ($mutators | ForEach-Object {
     if ($_ -match '\.eal$') { "<cf:ActionList>$(Esc $_)</cf:ActionList>" } else { "<cf:PreflightProfile>$(Esc $_)</cf:PreflightProfile>" }
@@ -605,6 +605,108 @@ function Get-ProofImages($pdf, $dir) {
     -RedirectStandardError (Join-Path $dir 'proof-stderr.txt') -RedirectStandardOutput (Join-Path $dir 'proof-stdout.txt')
   if ($p.ExitCode -ne 0) { Write-Log "proof pictures failed: $($p.ExitCode)"; return @() }
   @(Get-ChildItem $dir -Filter 'proof_*.jpg' | Sort-Object { [int]($_.BaseName -replace '\D', '') } | Select-Object -First 12)
+}
+
+# F-2306 fix: PitStop's own image-to-PDF step refuses TIFF on switch03 (library error 3035 for LZW and uncompressed
+# TIFFs alike, with or without -imageInput; PNG and JPEG open), so the helper makes the PDF itself. Windows' image
+# reader (WIC) decodes the TIFF one page at a time; CMYK stays CMYK (DeviceCMYK), gray stays gray, anything else becomes
+# 8-bit RGB. Each page is one image at the size its own resolution gives (96 dpi when the file says none), zlib
+# compressed, written before the next page is read. ICC profiles and alpha are dropped. At most 100 pages. A page over
+# 300 MB of pixels (config "tiffMaxPageMB") or a file over 1,500 MB in all ("tiffMaxTotalMB") is refused before its
+# pixels are read, so a small file that claims a huge size can't use up the server's memory.
+if (-not ('DrummondPdfZ' -as [type])) {
+Add-Type -TypeDefinition @'
+public static class DrummondPdfZ {
+  public static byte[] Zlib(byte[] d) {
+    var ms = new System.IO.MemoryStream();
+    ms.WriteByte(0x78); ms.WriteByte(0x9C);
+    using (var z = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionLevel.Optimal, true)) { z.Write(d, 0, d.Length); }
+    uint a = 1, b = 0;
+    for (int i = 0; i < d.Length; i++) { a = (a + d[i]) % 65521; b = (b + a) % 65521; }
+    uint s = (b << 16) | a;
+    ms.WriteByte((byte)(s >> 24)); ms.WriteByte((byte)(s >> 16)); ms.WriteByte((byte)(s >> 8)); ms.WriteByte((byte)s);
+    return ms.ToArray();
+  }
+}
+'@
+}
+
+function ConvertTo-ImagePdf($path, $out) {
+  Add-Type -AssemblyName PresentationCore, WindowsBase
+  $fs = [IO.File]::OpenRead($path)
+  try {
+    # No cache: pixels are decoded only when CopyPixels asks for them, one page at a time.
+    $dec = [Windows.Media.Imaging.BitmapDecoder]::Create($fs, [Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [Windows.Media.Imaging.BitmapCacheOption]::None)
+    $frames = @($dec.Frames | Select-Object -First 100)
+    $read = {
+      param($i, $limit)
+      $f = $frames[$i]
+      $name = $f.Format.ToString()
+      if ($name -match 'Cmyk') { $fmt = [Windows.Media.PixelFormats]::Cmyk32; $space = 'DeviceCMYK'; $n = 4 }
+      elseif ($name -match '^(Gray|BlackWhite)') { $fmt = [Windows.Media.PixelFormats]::Gray8; $space = 'DeviceGray'; $n = 1 }
+      else { $fmt = [Windows.Media.PixelFormats]::Rgb24; $space = 'DeviceRGB'; $n = 3 }
+      $w = [long]$f.PixelWidth; $h = [long]$f.PixelHeight
+      Test-ImageSize $w $h $n $limit
+      $src = if ($f.Format -eq $fmt) { $f } else { New-Object Windows.Media.Imaging.FormatConvertedBitmap($f, $fmt, $null, 0) }
+      $bytes = New-Object byte[] ($w * $h * $n)
+      $src.CopyPixels($bytes, [int]($w * $n), 0)
+      [pscustomobject]@{ W = $w; H = $h; DpiX = $f.DpiX; DpiY = $f.DpiY; Space = $space; Bytes = $bytes }
+    }
+    Write-ImagePdf $frames.Count $read $out
+  } finally { $fs.Dispose() }
+}
+
+# Throws before any pixels are read when a page is bigger than the caps allow. $limit.Left is what the file may still use.
+function Test-ImageSize([long]$w, [long]$h, [int]$n, $limit) {
+  $size = $w * $h * $n
+  if ($w -lt 1 -or $h -lt 1 -or $w -gt 100000 -or $h -gt 100000) { throw "image page is $w x $h pixels" }
+  if ($size -gt $limit.Page) { throw "image page needs $([math]::Round($size / 1MB)) MB, over the $([math]::Round($limit.Page / 1MB)) MB page cap" }
+  if ($size -gt $limit.Left) { throw "image file needs more than the $([math]::Round($limit.Total / 1MB)) MB cap" }
+  $limit.Left -= $size
+}
+
+# Writes a PDF with one image a page. $read is called with (page index, limit) for each page in turn and returns
+# { W, H, DpiX, DpiY, Space, Bytes }; each page is written and let go before the next is read.
+function Write-ImagePdf([int]$count, [scriptblock]$read, $out) {
+  $pageMB = if ($cfg -and $cfg.tiffMaxPageMB) { [long]$cfg.tiffMaxPageMB } else { 300 }
+  $totalMB = if ($cfg -and $cfg.tiffMaxTotalMB) { [long]$cfg.tiffMaxTotalMB } else { 1500 }
+  $limit = @{ Page = $pageMB * 1MB; Total = $totalMB * 1MB; Left = $totalMB * 1MB }
+  if ($count -lt 1) { throw 'image has no pages' }
+  $fs = [IO.File]::Create($out)
+  try {
+    $enc = [Text.Encoding]::ASCII
+    $offsets = New-Object 'System.Collections.Generic.List[long]'
+    $put = { param($t) $b = $enc.GetBytes($t); $fs.Write($b, 0, $b.Length) }
+    $obj = { param($t) $offsets.Add($fs.Position); & $put $t }
+    $head = [byte[]](0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x34, 0x0A, 0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A)
+    $fs.Write($head, 0, $head.Length)
+    $kids = (0..($count - 1) | ForEach-Object { "$(3 + 3 * $_) 0 R" }) -join ' '
+    & $obj "1 0 obj`n<< /Type /Catalog /Pages 2 0 R >>`nendobj`n"
+    & $obj "2 0 obj`n<< /Type /Pages /Kids [$kids] /Count $count >>`nendobj`n"
+    for ($i = 0; $i -lt $count; $i++) {
+      $p = & $read $i $limit
+      $o = 3 + 3 * $i
+      $dx = if ($p.DpiX -gt 1) { $p.DpiX } else { 96 }
+      $dy = if ($p.DpiY -gt 1) { $p.DpiY } else { 96 }
+      $pw = [math]::Round($p.W * 72 / $dx, 3).ToString([Globalization.CultureInfo]::InvariantCulture)
+      $ph = [math]::Round($p.H * 72 / $dy, 3).ToString([Globalization.CultureInfo]::InvariantCulture)
+      & $obj "$o 0 obj`n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $pw $ph] /Resources << /XObject << /Im0 $($o + 2) 0 R >> >> /Contents $($o + 1) 0 R >>`nendobj`n"
+      $c = "q $pw 0 0 $ph 0 0 cm /Im0 Do Q"
+      & $obj "$($o + 1) 0 obj`n<< /Length $($c.Length) >>`nstream`n$c`nendstream`nendobj`n"
+      $z = [DrummondPdfZ]::Zlib($p.Bytes)
+      & $obj "$($o + 2) 0 obj`n<< /Type /XObject /Subtype /Image /Width $($p.W) /Height $($p.H) /ColorSpace /$($p.Space) /BitsPerComponent 8 /Filter /FlateDecode /Length $($z.Length) >>`nstream`n"
+      $p = $null
+      $fs.Write($z, 0, $z.Length)
+      $z = $null
+      & $put "`nendstream`nendobj`n"
+    }
+    $xref = $fs.Position
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append("xref`n0 $($offsets.Count + 1)`n0000000000 65535 f `n")
+    foreach ($off in $offsets) { [void]$sb.Append($off.ToString('0000000000') + " 00000 n `n") }
+    [void]$sb.Append("trailer`n<< /Size $($offsets.Count + 1) /Root 1 0 R >>`nstartxref`n$xref`n%%EOF`n")
+    & $put $sb.ToString()
+  } finally { $fs.Dispose() }
 }
 
 # F-1498: what each rendered page holds, one letter a page: c (some color), k (black and grays only) or w (empty).
@@ -742,11 +844,14 @@ function Invoke-Job($job) {
       Write-Log "job $($job.id) proof pictures: $i"
       return
     } elseif ($tool -and $job.tool -eq 'tiff') {
-      # F-2306: a TIFF made into a PDF by the CLI in the same run that checks it.
+      # F-2306: the helper makes the TIFF into a PDF (ConvertTo-ImagePdf), then it's checked like any PDF.
       $src = Join-Path $dir 'input.tif'
       Move-Item -Force $in $src
-      $in = $src
-      $image = $true
+      try { ConvertTo-ImagePdf $src $in } catch { Remove-Item -Force $in -ErrorAction SilentlyContinue; Write-Log "job $($job.id) tiff read: $($_.Exception.Message)" }
+      if (-not (Test-Path $in) -or (Get-Item $in).Length -lt 100) {
+        Send-Result $job.id 'error' "We couldn't turn this picture into a PDF. Prepress will take a look." @{}
+        return
+      }
     } elseif ($tool -and $job.tool -eq 'gwg') {
       # F-2305: checked against the print standard's profile instead of ours; the file isn't changed.
       $gwg = $true
