@@ -221,6 +221,21 @@ if (-not $InDesign) {
     if ($pick.Count) { $pick[0].FullName } else { $null }
   }
   if ($gwgProfile) { $toolNames += 'gwg' }
+  # F-2309 (D792 a): "Our press CMYK". PitStop's Convert color step has no profile of its own: the CMYK it makes comes
+  # from the run's color management. So the tool runs stock lists (RGB to CMYK, then looks-black to black) with the
+  # house profile, GRACoL 2013 CRPC6, as the CMYK target. Config "houseCmykProfile" names another .icc; config
+  # tools.housecmyk names other lists; "noHouseCmyk" turns it off. Offered only when the profile and lists are found.
+  $resRoot = Split-Path $profilesRoot
+  $houseIcc = if ($cfg.houseCmykProfile) { [string]$cfg.houseCmykProfile } else { Join-Path $resRoot 'ICC\IDEAlliance\GRACoL2013_CRPC6.icc' }
+  $houseLists = @(if ($cfg.tools -and $cfg.tools.housecmyk) { $cfg.tools.housecmyk } else {
+    $colorLists = Join-Path $resRoot 'Action Lists\Color'
+    foreach ($n in @('Convert all RGB to CMYK', 'If it looks Black and convert to Black')) {
+      $f = Join-Path $colorLists "$n.eal"
+      if (Test-Path $f) { $f }
+    }
+  })
+  $srgb = Join-Path $env:SystemRoot 'System32\spool\drivers\color\sRGB Color Space Profile.icm'
+  if (-not $cfg.noHouseCmyk -and (Test-Path $houseIcc) -and $houseLists.Count -and $toolNames -notcontains 'housecmyk') { $toolNames += 'housecmyk' }
   $client = New-PortalClient 'pitstop' ($toolNames -join ',')
   # InDesign jobs are asked for on their own lane, named "indesign" with tool "indd", only while the exporter is alive.
   $inddClient = if ([type]::GetTypeFromProgID($inddProgId)) { New-PortalClient 'indesign' 'indd' } else { $null }
@@ -664,12 +679,20 @@ function Get-FlattenXml {
   "<cf:Flattening><cf:RasterVectorBalance>$bal</cf:RasterVectorBalance><cf:VectorResolution>$vec</cf:VectorResolution><cf:GradientResolution>$grad</cf:GradientResolution></cf:Flattening>"
 }
 
+# F-2309: color management for "Our press CMYK": RGB (sRGB when Windows has it) to the house CMYK profile, pictures
+# perceptual, text and shapes relative colorimetric, with black point compensation.
+function Get-HouseCmXml {
+  $rgb = if (Test-Path $srgb) { "<cf:RGB>$(Esc $srgb)</cf:RGB>" } else { '' }
+  $one = { param($intent) "<cf:Enabled>true</cf:Enabled><cf:RenderingIntent>$intent</cf:RenderingIntent><cf:SourceICCProfiles>$rgb<cf:CMYK>$(Esc $houseIcc)</cf:CMYK></cf:SourceICCProfiles><cf:TargetICCProfiles>$rgb<cf:CMYK>$(Esc $houseIcc)</cf:CMYK></cf:TargetICCProfiles>" }
+  "<cf:ColorManagement><cf:Images>$(& $one 'Perceptual')</cf:Images><cf:OtherObjects>$(& $one 'Relative')</cf:OtherObjects><cf:UseBlackPointCompensation>true</cf:UseBlackPointCompensation></cf:ColorManagement>"
+}
+
 # One CLI run: a config XML with the mutators in order (action list first, then the preflight profile), the JSON
 # report, and the output PDF for fix jobs. Returns the CLI exit code; preflight findings never make it nonzero.
 # With -Flatten the file is flattened first (F-2301), then the mutators run.
 # F-2303: with $reportPdf the run also writes PitStop's PDF report there. With -Image the input is a PNG or JPEG, made
 # into a PDF by the same run (PitStop refuses TIFF there; the tiff tool makes its own PDF first).
-function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [switch]$Flatten, $reportPdf = $null, [switch]$Image) {
+function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [switch]$Flatten, $reportPdf = $null, [switch]$Image, [switch]$HouseCmyk) {
   $m = ($mutators | ForEach-Object {
     if ($_ -match '\.eal$') { "<cf:ActionList>$(Esc $_)</cf:ActionList>" } else { "<cf:PreflightProfile>$(Esc $_)</cf:PreflightProfile>" }
   }) -join "`n    "
@@ -678,7 +701,7 @@ function Invoke-PitStop($in, $out, $report, [string[]]$mutators, $taskReport, [s
   $tpl = if ($cfg.reportTemplate -and (Test-Path $cfg.reportTemplate)) { "<cf:ReportTemplatePath>$(Esc $cfg.reportTemplate)</cf:ReportTemplatePath>" } else { '' }
   $pdfRepXml = if ($reportPdf) { "<cf:ReportPDF><cf:ReportPath>$(Esc $reportPdf)</cf:ReportPath>$tpl</cf:ReportPDF>" } else { '' }
   $flatXml = if ($Flatten) { Get-FlattenXml } else { '' }
-  $cmXml = if ($Flatten) { '<cf:ColorManagement><cf:AllObjects><cf:Enabled>true</cf:Enabled><cf:SourceICCProfiles></cf:SourceICCProfiles></cf:AllObjects></cf:ColorManagement>' } else { '' }
+  $cmXml = if ($HouseCmyk) { Get-HouseCmXml } elseif ($Flatten) { '<cf:ColorManagement><cf:AllObjects><cf:Enabled>true</cf:Enabled><cf:SourceICCProfiles></cf:SourceICCProfiles></cf:AllObjects></cf:ColorManagement>' } else { '' }
   $xml = @"
 <?xml version="1.0" encoding="utf-8"?>
 <cf:Configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:cf="http://www.enfocus.com/PitStop/25.03/PitStopServerCLI_Configuration.xsd">
@@ -967,6 +990,7 @@ function Invoke-Job($job) {
     $flatten = $false
     $image = $false
     $gwg = $false
+    $houseCm = $false
     if ($fix -and $job.fixes) { $applied = @(Find-StockLists @($job.fixes)) }
     if ($fix) { if ($applied.Count) { $mutators += @($applied | ForEach-Object { $_.path }) } else { $mutators += $cfg.actionList } }
     if ($tool -and $job.tool -eq 'indd') {
@@ -1036,6 +1060,10 @@ function Invoke-Job($job) {
     } elseif ($tool -and $job.tool -eq 'gwg') {
       # F-2305: checked against the print standard's profile instead of ours; the file isn't changed.
       $gwg = $true
+    } elseif ($tool -and $job.tool -eq 'housecmyk' -and $houseLists.Count -and (Test-Path $houseIcc)) {
+      # F-2309: the stock lists with the house CMYK profile as the run's target.
+      $mutators += $houseLists
+      $houseCm = $true
     } elseif ($tool) {
       # The tool's action lists (config "tools", one array per tool name). A tool that isn't set up here is an error,
       # so the customer is told rather than given an unchanged copy.
@@ -1049,7 +1077,7 @@ function Invoke-Job($job) {
     }
     $mutators += $(if ($gwg) { $gwgProfile } else { $cfg.profile })
     $repPdf = if ($cfg.noReportPdf) { $null } else { Join-Path $dir 'report.pdf' }
-    $code = Invoke-PitStop $in $out $report $mutators $task -Flatten:$flatten -reportPdf $repPdf -Image:$image
+    $code = Invoke-PitStop $in $out $report $mutators $task -Flatten:$flatten -reportPdf $repPdf -Image:$image -HouseCmyk:$houseCm
     if ($code -ne 0) {
       $err = (Get-Content (Join-Path $dir 'stderr.txt') -ErrorAction SilentlyContinue | Where-Object { $_ } | Select-Object -Last 1)
       # Council 12-13: the customer sees plain words; the code and the CLI's own message stay in the log.
