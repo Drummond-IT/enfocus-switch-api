@@ -918,6 +918,36 @@ function Get-PageColors($pngs) {
   $out
 }
 
+# OI-703 (Bart Walker 2026-12-14: total ink 280% preferred, 310% most): the most total ink on the first 12 pages, in
+# percent, read from a 24 dpi CMYK render by Ghostscript. The darkest 0.1% of samples is skipped, so one stray pixel
+# doesn't count. An estimate for staff only (small type is averaged away at this size); $null when it can't be read.
+function Get-MaxInk($pdf, $dir) {
+  if (-not ($cfg.ghostscript -and (Test-Path $cfg.ghostscript))) { return $null }
+  $gsArgs = @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dQUIET', '-sDEVICE=tiff32nc', '-r24', '-dFirstPage=1', '-dLastPage=12', "-sOutputFile=`"$(Join-Path $dir 'ink%03d.tif')`"", "`"$pdf`"")
+  $code = Invoke-Native $cfg.ghostscript $gsArgs (Join-Path $dir 'ink-stderr.txt')
+  $tifs = @(Get-ChildItem -LiteralPath $dir -File -Filter 'ink*.tif' | Sort-Object Name | Select-Object -First 12)
+  if ($code -ne 0 -or -not $tifs.Count) { return $null }
+  Add-Type -AssemblyName PresentationCore, WindowsBase
+  $hist = New-Object 'int[]' 1021
+  $n = 0
+  foreach ($t in $tifs) {
+    $fs = [IO.File]::OpenRead($t.FullName)
+    try {
+      $dec = New-Object System.Windows.Media.Imaging.TiffBitmapDecoder($fs, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+      $f = $dec.Frames[0]
+      if ($f.Format -ne [System.Windows.Media.PixelFormats]::Cmyk32 -or $f.PixelWidth * $f.PixelHeight -gt 4000000) { continue }
+      $stride = $f.PixelWidth * 4
+      $buf = New-Object 'byte[]' ($stride * $f.PixelHeight)
+      $f.CopyPixels($buf, $stride, 0)
+      for ($i = 0; $i -lt $buf.Length; $i += 4) { $hist[$buf[$i] + $buf[$i + 1] + $buf[$i + 2] + $buf[$i + 3]]++; $n++ }
+    } finally { $fs.Dispose() }
+  }
+  if (-not $n) { return $null }
+  $skip = [Math]::Floor($n * 0.001)
+  for ($v = 1020; $v -ge 0; $v--) { $skip -= $hist[$v]; if ($skip -lt 0) { return [int][Math]::Round($v * 100 / 255) } }
+  return 0
+}
+
 function Send-Result($id, $status, $message, $files, $fields = @{}) {
   $form = New-Object System.Net.Http.MultipartFormDataContent
   $form.Add((New-Object System.Net.Http.StringContent $status), 'status')
@@ -1101,6 +1131,7 @@ function Invoke-Job($job) {
     $fields = @{}
     if ($applied.Count) { $fields.applied = (@($applied | ForEach-Object { $_.name }) -join '|') }
     try { if ($pngs.Count) { $fields.pages = Get-PageColors $pngs } } catch { Write-Log "job $($job.id) page read: $($_.Exception.Message)" }
+    try { $ink = Get-MaxInk $(if ($fix -or $tool) { $out } else { $in }) $dir; if ($null -ne $ink) { $fields.maxink = [string]$ink } } catch { Write-Log "job $($job.id) ink read: $($_.Exception.Message)" }
     Send-Result $job.id 'ok' '' $files $fields
     Write-Log "job $($job.id) $($job.mode) done, $i previews"
   } catch {
