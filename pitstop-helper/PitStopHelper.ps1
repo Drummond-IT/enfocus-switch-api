@@ -962,6 +962,8 @@ function Send-Result($id, $status, $message, $files, $fields = @{}) {
   # Council 12-13: a network blip or a portal 5xx after a long run shouldn't lose the result: up to 3 tries, 10 and
   # 30 seconds apart. A 4xx (the claim is gone, or the body is refused) isn't retried.
   $url = "$portal/api/pitstop/result?id=$([Uri]::EscapeDataString($id))"
+  # OI-706: name this claim, so a late result from an earlier claim of the same file is turned away by the portal.
+  if ($script:claim) { $url += "&claim=$($script:claim)" }
   try {
     foreach ($try in 1..3) {
       $code = 0; $why = ''
@@ -998,6 +1000,7 @@ function Invoke-Job($job) {
   # Council 12-13: the job id names a folder that is deleted afterwards, and the file URL gets the helper's secret, so
   # both are checked: an id of letters, digits, _ and - only, and a file on this helper's own portal over HTTPS.
   $jid = [string]$job.id
+  $script:claim = if ([string]$job.claim -match '^[0-9a-f]{1,64}$') { [string]$job.claim } else { '' }
   if ($jid -notmatch '^[A-Za-z0-9_-]{1,64}$') { Write-Log "job refused: bad id"; return }
   if (-not ([string]$job.file).StartsWith("$portal/api/pitstop/file", [StringComparison]::OrdinalIgnoreCase) -or $portal -notmatch '^https://') {
     Write-Log "job $jid refused: file is not on $portal"
