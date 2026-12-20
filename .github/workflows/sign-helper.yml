@@ -1,0 +1,41 @@
+# F-1561 (D635): signs the PitStop helper script each time it reaches master, so switch03 runs an auto-update only
+# when GitHub signed it. The private key lives only in the HELPER_SIGNING_KEY secret (made on Chris's Mac, never
+# shown). The signature goes to the helper-signatures branch as PitStopHelper.ps1.sig.json, which the portal copy
+# (wavelength-dashboard src/pitstop-helper-script.js) carries next to the script.
+name: Sign PitStop helper
+on:
+  push:
+    branches: [master]
+    paths: ['pitstop-helper/PitStopHelper.ps1']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: sign-helper
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign
+        env:
+          HELPER_SIGNING_KEY: ${{ secrets.HELPER_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HELPER_SIGNING_KEY" ]; then echo "HELPER_SIGNING_KEY is not set; nothing signed."; exit 1; fi
+          f=pitstop-helper/PitStopHelper.ps1
+          sha=$(sha256sum "$f" | cut -d' ' -f1)
+          at=$(git log -1 --format=%ct -- "$f")
+          k=$(mktemp); chmod 600 "$k"; printf '%s\n' "$HELPER_SIGNING_KEY" > "$k"
+          sig=$(printf 'drummond-pitstop-helper|%s|%s' "$sha" "$at" | openssl dgst -sha256 -sign "$k" | base64 -w0)
+          rm -f "$k"
+          printf '{"sha256":"%s","signedAt":%s,"commit":"%s","signature":"%s"}\n' "$sha" "$at" "$GITHUB_SHA" "$sig" > /tmp/PitStopHelper.ps1.sig.json
+          cat /tmp/PitStopHelper.ps1.sig.json
+      - name: Publish to helper-signatures
+        run: |
+          set -euo pipefail
+          git config user.name github-actions; git config user.email github-actions@users.noreply.github.com
+          if git fetch -q origin helper-signatures; then git checkout -q -B helper-signatures FETCH_HEAD; else git checkout -q --orphan helper-signatures; git rm -rq --cached . ; find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +; fi
+          cp /tmp/PitStopHelper.ps1.sig.json PitStopHelper.ps1.sig.json
+          git add PitStopHelper.ps1.sig.json
+          git commit -qm "Signature for PitStopHelper.ps1 at $GITHUB_SHA" || exit 0
+          git push -q origin helper-signatures
