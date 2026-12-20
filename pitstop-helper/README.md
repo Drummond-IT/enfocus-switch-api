@@ -145,6 +145,14 @@ can name another method for a test; the helper logs it when it isn't `EnforceInt
 `powershell -ExecutionPolicy Bypass -File .\PitStopHelper.ps1 -SelfUpdate` downloads the script from the portal,
 keeps the old copy as `PitStopHelper.ps1.before-update` and restarts the task.
 
+Automatic updates (F-1561, D635): when the portal serves a different script, each helper (test and live) fetches it
+on an empty poll and runs it only if it carries a signature from the release key. GitHub makes that signature when the
+script reaches master (`.github/workflows/sign-helper.yml`, secret `HELPER_SIGNING_KEY`, published to the
+`helper-signatures` branch); the portal copy carries it in the `X-Helper-Signed-At` and `X-Helper-Signature` headers.
+The public key is `$releaseKey` in the script. A copy signed before the running one is refused, and a failed check
+waits an hour. `"autoUpdate": false` in config.json turns it off. A new key means a new `$releaseKey` and one manual
+`-SelfUpdate`.
+
 ## Files on switch03
 
 Everything lives in `C:\ProgramData\DrummondPitStopHelper` (SYSTEM and Administrators only):

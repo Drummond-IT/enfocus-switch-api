@@ -20,6 +20,12 @@
 # Update: powershell -ExecutionPolicy Bypass -File C:\ProgramData\DrummondPitStopHelper\PitStopHelper.ps1 -SelfUpdate
 #   fetches this script from the portal (GET /api/pitstop/helper-script, same secret), keeps the old copy as
 #   PitStopHelper.ps1.before-update and restarts the task. Undo: copy that file back and restart the task.
+# Auto-update (F-1561, D635): the portal names the SHA-256 of the script it serves on every empty poll
+#   (X-Helper-Script). When it differs from this file, the helper fetches the script and runs it only when it carries
+#   a signature from the release key below, made by GitHub when the script reached master (.github/workflows/
+#   sign-helper.yml). The portal never holds that key, so the portal alone can't change what runs here. A signed copy
+#   older than this one is refused (no rollback). It keeps .before-update, as -SelfUpdate does. Config "autoUpdate":
+#   false turns it off; it is off while $releaseKey below is empty.
 # Config: C:\ProgramData\DrummondPitStopHelper\config.json (written by Install-PitStopHelper.ps1).
 # InDesign: with -InDesign the script runs as the InDesign exporter (D320 c, F-1504) in a signed-in session (desktop
 #   InDesign can't run as SYSTEM). It never reads config.json or the secret and never calls the portal: the PitStop
@@ -65,6 +71,41 @@ if ($InDesign) {
 }
 $liveDir = Join-Path $env:ProgramData 'DrummondPitStopHelperLive'
 $liveTask = 'Drummond PitStop helper (live)'
+
+# F-1561 (D635): the public half of the release key that signs this script (RSA 3072, as .NET XML; made 2026-12-20,
+# SHA-256 of its DER 6492104c2b4c4f2bf20bf25e120e1d9c14d6a02166ce82e8f439818bd01906bd). Empty = no auto-update.
+$releaseKey = '<RSAKeyValue><Modulus>jT8YkrloKk0OPGYlHsSVfUwmFLIVbi6Hi+lpIkMLAIy53raCQKAtwHiw4nGAWBD/ez9uqrY10uoUFChNjYI0Ht1TntEalx2blxMOIBoPhQCKt7k5DYym29iFA6/sI1sq774TZY3pPpaT6Ca6TiUTRo9gNoO6J4WOx/PbvSXRBdaCyPRNwzIO+wM1Lkxn46uBHnU3/5f1atDEy8LeWZ442vMns9apYLXQQtcHezhH7DcXaSJTRWcjI6nvYlDyeWj7wBtwkKArFezXCoNV0VIeRbfY8uifS4WH9m0brbRZguQIxPG1n3yR/TelZezaBlEOAvZ38D+ocqxzG9KsMmte9I8Y0fF8xK42qtVMuSVWVnvXP83zCKkma7MJvIY656JtE7CnO7fCpWbaCP6FcnlnqRVA8Lu23+io+SYQnnKbARNzxxG9Lzmb4CCRL7AQB8yWfVhT7wjBaqbTaI7zK9jruzSQKfysDgGieGNuKmBkAQOl5NaZ6Vv6scYt40HXRQhh</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+# The signed message: "drummond-pitstop-helper|<sha256 hex of the script>|<unix seconds the script reached master>".
+function Test-ReleaseSignature([string]$sha, [string]$signedAt, [string]$signature) {
+  if (-not $releaseKey -or $sha -notmatch '^[0-9a-f]{64}$' -or $signedAt -notmatch '^[0-9]{9,11}$' -or -not $signature) { return $false }
+  $sig = try { [Convert]::FromBase64String($signature) } catch { return $false }
+  $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+  try {
+    $rsa.FromXmlString($releaseKey)
+    $msg = [Text.Encoding]::ASCII.GetBytes("drummond-pitstop-helper|$sha|$signedAt")
+    return $rsa.VerifyData($msg, [Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256'), $sig)
+  } catch { return $false } finally { $rsa.Dispose() }
+}
+function Get-Sha256Hex([byte[]]$bytes) { -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) }
+# The signing time of the copy that runs now, kept beside it (written only after a signature checked out).
+function Get-SignedAt([string]$scriptPath) {
+  $f = "$scriptPath.signed-at"
+  if (Test-Path -LiteralPath $f) { $v = (Get-Content -Raw -LiteralPath $f).Trim(); if ($v -match '^[0-9]{9,11}$') { return [long]$v } }
+  0
+}
+# GET helper-script with its signature headers. Returns @{ Bytes; Text; Sha; SignedAt; Signature }.
+function Get-PortalScript($http, [string]$from) {
+  $resp = $http.GetAsync("$from/api/pitstop/helper-script").GetAwaiter().GetResult()
+  if ([int]$resp.StatusCode -ne 200) { throw "$from answered $([int]$resp.StatusCode) for the helper script." }
+  $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+  $text = (New-Object Text.UTF8Encoding $false, $true).GetString($bytes)
+  if ($text.Length -lt 2000 -or $text -notmatch '# PitStop helper for Drummond One') { throw "$from did not send the helper script." }
+  $errs = $null
+  [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs)
+  if ($errs -and $errs.Count) { throw "The script from $from has $($errs.Count) syntax errors (first: $($errs[0].Message)); nothing was changed." }
+  $h = { param($n) $v = $null; if ($resp.Headers.TryGetValues($n, [ref]$v)) { [string]@($v)[0] } else { '' } }
+  @{ Bytes = $bytes; Text = $text; Sha = (Get-Sha256Hex $bytes); SignedAt = (& $h 'X-Helper-Signed-At'); Signature = (& $h 'X-Helper-Signature') }
+}
 # The live helper's folder holds its secret and the script its SYSTEM task runs, so it is trusted only when it is a
 # real folder (not a link), owned by SYSTEM or Administrators, with a protected list naming no one else. A folder that
 # isn't (someone made it first) is moved aside and a new one made with its permissions in the same call.
@@ -246,19 +287,18 @@ if ($SelfUpdate) {
   # Council 12-13: a script is written only when it parses with no errors, and each copy takes its script from its OWN
   # portal with its own secret: the test copy from the test site, the live copy from the live site. So a broken or
   # unfinished script on the test site can never reach the live helper.
-  function Get-CheckedScript($http, [string]$from) {
-    $text = $http.GetStringAsync("$from/api/pitstop/helper-script").GetAwaiter().GetResult()
-    if ($text.Length -lt 2000 -or $text -notmatch '# PitStop helper for Drummond One') { throw "$from did not send the helper script." }
-    $errs = $null
-    [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs)
-    if ($errs -and $errs.Count) { throw "The script from $from has $($errs.Count) syntax errors (first: $($errs[0].Message)); nothing was changed." }
-    $text
+  # Writes a fetched script in place, keeping .before-update. Its signing time is kept only when its signature checks
+  # out (F-1561), so auto-update later refuses anything signed before it; otherwise the old record is removed.
+  function Write-Script([string]$path, $got) {
+    if (Test-Path -LiteralPath $path) { Copy-Item -Force -LiteralPath $path "$path.before-update" }
+    [IO.File]::WriteAllBytes($path, $got.Bytes)
+    if (Test-ReleaseSignature $got.Sha $got.SignedAt $got.Signature) { Set-Content -LiteralPath "$path.signed-at" -Value $got.SignedAt -Encoding ASCII }
+    else { Remove-Item -LiteralPath "$path.signed-at" -Force -ErrorAction SilentlyContinue }
   }
-  $new = Get-CheckedScript $client $portal
+  $got = Get-PortalScript $client $portal
   $me = $PSCommandPath
-  Copy-Item -Force $me "$me.before-update"
-  [IO.File]::WriteAllText($me, $new, (New-Object Text.UTF8Encoding $false))
-  Write-Log "helper updated from $portal ($($new.Length) characters)"
+  Write-Script $me $got
+  Write-Log "helper updated from $portal ($($got.Text.Length) characters)"
   # D631 a: the live copy, from the live site.
   $liveCopy = Join-Path $liveDir 'PitStopHelper.ps1'
   if ($root -ne $liveDir -and (Test-Path -LiteralPath $liveDir)) {
@@ -276,10 +316,9 @@ if ($SelfUpdate) {
         $liveHttp.Timeout = [TimeSpan]::FromMinutes(2)
         $liveHttp.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $liveKey)
         $liveKey = $null
-        $liveNew = Get-CheckedScript $liveHttp $livePortal
-        if (Test-Path -LiteralPath $liveCopy) { Copy-Item -Force $liveCopy "$liveCopy.before-update" }
-        [IO.File]::WriteAllText($liveCopy, $liveNew, (New-Object Text.UTF8Encoding $false))
-        Write-Log "live helper updated from $livePortal ($($liveNew.Length) characters)"
+        $liveGot = Get-PortalScript $liveHttp $livePortal
+        Write-Script $liveCopy $liveGot
+        Write-Log "live helper updated from $livePortal ($($liveGot.Text.Length) characters)"
       } catch {
         Write-Log "live copy not updated: $($_.Exception.Message)"
         "The live copy was not updated: $($_.Exception.Message)"
@@ -1187,6 +1226,29 @@ if ($InDesign) {
   return
 }
 
+# F-1561 (D635): replace this file with the portal's copy when the portal names a different one and its release
+# signature checks out, then run the new copy in this process's place (the task keeps one process tree, so stopping
+# the task stops it). A copy that fails a check is not tried again for an hour.
+$selfSha = Get-Sha256Hex ([IO.File]::ReadAllBytes($PSCommandPath))
+$script:updateRetryAt = [datetime]::MinValue
+function Update-FromPortal([string]$want) {
+  if ($cfg.autoUpdate -eq $false -or -not $releaseKey -or $want -notmatch '^[0-9a-f]{64}$' -or $want -eq $selfSha -or (Get-Date) -lt $script:updateRetryAt) { return }
+  $script:updateRetryAt = (Get-Date).AddHours(1)
+  $got = Get-PortalScript $client $portal
+  $why = if ($got.Sha -ne $want) { 'the script did not match the one the portal named' }
+    elseif (-not (Test-ReleaseSignature $got.Sha $got.SignedAt $got.Signature)) { 'its release signature did not check out' }
+    elseif ([long]$got.SignedAt -le (Get-SignedAt $PSCommandPath)) { 'it is not newer than the copy running now' }
+    else { '' }
+  if ($why) { Write-Log "auto-update skipped ($($got.Sha.Substring(0,8))): $why; trying again in an hour"; return }
+  $me = $PSCommandPath
+  Copy-Item -Force -LiteralPath $me "$me.before-update"
+  [IO.File]::WriteAllBytes($me, $got.Bytes)
+  Set-Content -LiteralPath "$me.signed-at" -Value $got.SignedAt -Encoding ASCII
+  Write-Log "auto-update: script $($selfSha.Substring(0,8)) -> $($got.Sha.Substring(0,8)) (signed $($got.SignedAt)); running the new copy"
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $me -ConfigPath $ConfigPath
+  exit $LASTEXITCODE
+}
+
 Write-Log "helper started, portal $portal"
 # Council 12-13: a job cut short (the task stopped mid-run) leaves its work folder behind; none is in use at start.
 Get-ChildItem -LiteralPath $work -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Za-z0-9_-]{1,64}$' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1208,7 +1270,12 @@ do {
       $job = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json
       Invoke-Job $job
       continue   # ask again right away while work is waiting
-    } elseif ([int]$r.StatusCode -ne 204) {
+    } elseif ([int]$r.StatusCode -eq 204) {
+      $v = $null
+      if (-not $Once -and $r.Headers.TryGetValues('X-Helper-Script', [ref]$v)) {
+        try { Update-FromPortal ([string]@($v)[0]) } catch { Write-Log "auto-update error: $($_.Exception.Message)" }
+      }
+    } else {
       Write-Log "portal answered $([int]$r.StatusCode)"
     }
   } catch { Write-Log "poll error: $($_.Exception.Message)" }
