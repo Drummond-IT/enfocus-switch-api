@@ -678,10 +678,14 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
     # document's own Links folder first, else one file of that name anywhere in the package (two or more = ambiguous).
     $docLinks = Join-Path $doc.DirectoryName 'Links'
     $pkgFiles = @(Get-ChildItem -LiteralPath $pkg -Recurse -File | Where-Object { $_.Name -notlike '._*' -and $_.FullName -notmatch '__MACOSX' })
+    # D313 (OI-296 relink): only placed artwork is relinked. A placed InDesign file (.indd, .idms, .idml) has links of
+    # its own that InDesign would follow, so it is never relinked or read and counts as not in the package.
+    $assetExt = '.tif', '.tiff', '.jpg', '.jpeg', '.png', '.psd', '.eps', '.ai', '.pdf', '.gif', '.bmp', '.svg'
     for ($n = 1; $n -le $d.Links.Count; $n++) {
       $l = $d.Links.Item($n)
+      if ([IO.Path]::GetExtension([string]$l.Name) -in '.indd', '.idms', '.idml') { $bad += $l.Name; continue }
       if (-not (Test-InPackage $l.FilePath $pkg)) {
-        $same = @($pkgFiles | Where-Object { $_.Name -eq $l.Name })
+        $same = @($pkgFiles | Where-Object { $_.Name -eq $l.Name -and $_.Extension -in $assetExt })
         $pick = $same | Where-Object { $_.DirectoryName -eq $docLinks } | Select-Object -First 1
         if (-not $pick -and $same.Count -eq 1) { $pick = $same[0] }
         if ($pick -and (Test-InPackage $pick.FullName $pkg)) {
