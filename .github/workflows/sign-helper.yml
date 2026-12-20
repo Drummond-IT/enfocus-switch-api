@@ -13,6 +13,8 @@ permissions:
 concurrency: sign-helper
 jobs:
   sign:
+    # Only master is ever signed, even when the workflow is started by hand on another branch.
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +26,8 @@ jobs:
           if [ -z "$HELPER_SIGNING_KEY" ]; then echo "HELPER_SIGNING_KEY is not set; nothing signed."; exit 1; fi
           f=pitstop-helper/PitStopHelper.ps1
           sha=$(sha256sum "$f" | cut -d' ' -f1)
-          at=$(git log -1 --format=%ct -- "$f")
+          # The run's own clock, not the commit date a pusher can set (a future date would block later updates).
+          at=$(date +%s)
           k=$(mktemp); chmod 600 "$k"; printf '%s\n' "$HELPER_SIGNING_KEY" > "$k"
           sig=$(printf 'drummond-pitstop-helper|%s|%s' "$sha" "$at" | openssl dgst -sha256 -sign "$k" | base64 -w0)
           rm -f "$k"
