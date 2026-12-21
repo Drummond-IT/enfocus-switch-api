@@ -673,8 +673,28 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
   try {
     $script:inddStep = 'links'
     $bad = @()
+    # OI-296: a packaged document still names the designer's own paths (D:\Jobs\...\Links\x.tif), not the copy in the
+    # package, and CheckLinksAtOpen is off. Point each such link at the file of the same name in the package: the
+    # document's own Links folder first, else one file of that name anywhere in the package (two or more = ambiguous).
+    $docLinks = Join-Path $doc.DirectoryName 'Links'
+    $pkgFiles = @(Get-ChildItem -LiteralPath $pkg -Recurse -File | Where-Object { $_.Name -notlike '._*' -and $_.FullName -notmatch '__MACOSX' })
+    # D313 (OI-296 relink): only placed artwork is relinked. A placed InDesign file (.indd, .idms, .idml) has links of
+    # its own that InDesign would follow, so it is never relinked or read and counts as not in the package.
+    $assetExt = '.tif', '.tiff', '.jpg', '.jpeg', '.png', '.psd', '.eps', '.ai', '.pdf', '.gif', '.bmp', '.svg'
     for ($n = 1; $n -le $d.Links.Count; $n++) {
       $l = $d.Links.Item($n)
+      if ([IO.Path]::GetExtension([string]$l.Name) -in '.indd', '.idms', '.idml') { $bad += $l.Name; continue }
+      if (-not (Test-InPackage $l.FilePath $pkg)) {
+        $same = @($pkgFiles | Where-Object { $_.Name -eq $l.Name -and $_.Extension -in $assetExt })
+        $pick = $same | Where-Object { $_.DirectoryName -eq $docLinks } | Select-Object -First 1
+        if (-not $pick -and $same.Count -eq 1) { $pick = $same[0] }
+        if ($pick -and (Test-InPackage $pick.FullName $pkg)) {
+          $script:inddStep = "relink $($l.Name)"
+          try { [void]$l.Relink($pick.FullName) } catch { }
+          $l = $d.Links.Item($n)
+          $script:inddStep = 'links'
+        }
+      }
       if (-not (Test-InPackage $l.FilePath $pkg)) { $bad += $l.Name }   # outside the package, a network path or a URL: never read
       elseif ($l.Status -eq 1819109747) { $bad += $l.Name }        # missing
       elseif ($l.Status -eq 1819242340) { [void]$l.Update() }      # out of date (times changed by the zip): read the file again
