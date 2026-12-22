@@ -236,7 +236,7 @@ function New-PortalClient([string]$name, [string]$tools) {
   $c = New-Object System.Net.Http.HttpClient
   $c.Timeout = [TimeSpan]::FromMinutes(10)
   $c.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', (Get-Secret))
-  $c.DefaultRequestHeaders.UserAgent.ParseAdd('DrummondPitStopHelper/2')
+  $c.DefaultRequestHeaders.UserAgent.ParseAdd("DrummondPitStopHelper/2 ($((Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath).Hash.Substring(0, 8).ToLower()))")   # which copy runs, seen in pitstop_helper_state
   $c.DefaultRequestHeaders.Add('X-Helper-Name', $name)
   if ($tools) { $c.DefaultRequestHeaders.Add('X-Helper-Tools', $tools) }
   $c
@@ -690,10 +690,19 @@ function Export-InDesign($src, $dir, $name, $pdfOut) {
         if (-not $pick -and $same.Count -eq 1) { $pick = $same[0] }
         if ($pick -and (Test-InPackage $pick.FullName $pkg)) {
           $script:inddStep = "relink $($l.Name)"
-          try { [void]$l.Relink($pick.FullName) } catch { }
+          $err = ''
+          try { [void]$l.Relink($pick.FullName) } catch { $err = $_.Exception.Message }
           $l = $d.Links.Item($n)
+          if (-not (Test-InPackage $l.FilePath $pkg)) {
+            # OI-296 (12-22): the package test still failed after the relink above, and its error was swallowed. Try
+            # again through InDesign's own script engine, which takes a File object; the path goes in as an argument,
+            # never as script text.
+            try { [void]$app.DoScript('app.documents.itemByID(arguments[0]).links.itemByID(arguments[1]).relink(File(arguments[2]))', 1246973031, @([int]$d.Id, [int]$l.Id, [string]$pick.FullName)) } catch { $err = "$err / script: $($_.Exception.Message)" }
+            $l = $d.Links.Item($n)
+          }
+          if (-not (Test-InPackage $l.FilePath $pkg)) { Write-Log "relink $($l.Name) failed: $err (link still at $($l.FilePath))" }
           $script:inddStep = 'links'
-        }
+        } elseif (-not $pick) { Write-Log "relink $($l.Name): $($same.Count) files of that name in the package, none picked" }
       }
       if (-not (Test-InPackage $l.FilePath $pkg)) { $bad += $l.Name }   # outside the package, a network path or a URL: never read
       elseif ($l.Status -eq 1819109747) { $bad += $l.Name }        # missing
