@@ -458,6 +458,41 @@ function Test-ExporterAlive {
   (Test-Path $f) -and ((Get-Date) - (Get-Item $f).LastWriteTime).TotalMinutes -lt 3
 }
 
+# Brings the exporter back when it goes quiet (2026-12-22: it stopped for hours with nothing in its log, and the
+# task's own restart setting didn't start it again). A task that isn't running is started after 5 quiet minutes. One
+# that still says Running may be on a long export, which doesn't touch alive.txt, so it gets 20 minutes, on top of the
+# 15 Invoke-Handoff already waited. Quiet time counts from when this helper first saw it, so a restart of the server
+# or the helper never counts as quiet. Tries are spaced 10, 20, 40, then 60 minutes apart (nobody signed in = it can't
+# start). A Disabled task was turned off by a person and is left alone, and InDesign itself is never closed.
+$script:exporterQuiet = $null
+$script:exporterTries = 0
+$script:exporterNextTry = [datetime]::MinValue
+function Restore-Exporter {
+  $now = Get-Date
+  if (Test-ExporterAlive) {
+    if ($script:exporterTries) { Write-Log 'InDesign exporter is answering again' }
+    $script:exporterQuiet = $null; $script:exporterTries = 0; $script:exporterNextTry = [datetime]::MinValue
+    return
+  }
+  if (-not $script:exporterQuiet) { $script:exporterQuiet = $now }
+  if ($now -lt $script:exporterNextTry) { return }
+  $name = 'Drummond InDesign export'
+  $state = [string](Get-ScheduledTask -TaskName $name -ErrorAction Stop).State
+  if ($state -eq 'Disabled') { return }
+  $quiet = ($now - $script:exporterQuiet).TotalMinutes
+  if ($quiet -lt $(if ($state -eq 'Running') { 20 } else { 5 })) { return }
+  $script:exporterTries++
+  $script:exporterNextTry = $now.AddMinutes([Math]::Min(60, 10 * [Math]::Pow(2, [Math]::Min(3, $script:exporterTries - 1))))
+  $last = (Get-ScheduledTaskInfo -TaskName $name -ErrorAction SilentlyContinue).LastTaskResult
+  Write-Log "InDesign exporter quiet for $([int]$quiet) minutes (task $state, last result $last); restarting it, try $($script:exporterTries)"
+  if ($state -eq 'Running') {
+    Stop-ScheduledTask -TaskName $name
+    foreach ($w in 1..15) { if ([string](Get-ScheduledTask -TaskName $name).State -ne 'Running') { break }; Start-Sleep 1 }
+  }
+  Start-ScheduledTask -TaskName $name
+  $script:exporterQuiet = $now   # a new start gets its full time before it counts as quiet again
+}
+
 # Reads a file the exporter's user wrote, opening it once: never through a junction, symlink or hard link. The open
 # doesn't follow a link at the end, and the handle's final path must be the path asked for (so no folder on the way
 # was a link), with one name only (no hard link) and no reparse point. The bytes come from that same handle.
@@ -1284,6 +1319,7 @@ Get-ChildItem -LiteralPath $work -Directory -ErrorAction SilentlyContinue | Wher
 $pollSeconds = if ([int]$cfg.pollSeconds -gt 0) { [int]$cfg.pollSeconds } else { 15 }
 do {
   try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
+  if ($script:exporterOk) { try { Restore-Exporter } catch { Write-Log "exporter restart error: $($_.Exception.Message)" } }
   # One InDesign job, on its own lane, while the exporter is alive; then always one ordinary job, so an
   # InDesign backlog never holds up regular PDF checks.
   $busy = $false
