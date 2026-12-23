@@ -245,8 +245,9 @@ if (-not $InDesign) {
   # The PitStop tools set up here (config "tools"), named on every poll so the portal offers only those (F-1494, F-1499).
   $toolNames = @(if ($cfg.tools) { $cfg.tools.PSObject.Properties | ForEach-Object { $_.Name } })
   # F-1505: EPS and PostScript to PDF with Ghostscript (config "ghostscript", the path to gswin64c.exe), as tool "topdf".
-  # F-2157: separations and ink coverage, also with Ghostscript, as tool "seps".
-  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf'; $toolNames += 'seps' }
+  # F-2157: separations and ink coverage, also with Ghostscript, as tool "seps". F-5450: type turned to outlines, as tool
+  # "outline". F-5451: a small screen-color copy to share, as tool "small".
+  if ($cfg.ghostscript -and (Test-Path $cfg.ghostscript)) { $toolNames += 'topdf'; $toolNames += 'seps'; $toolNames += 'outline'; $toolNames += 'small' }
   # F-2301: flattening needs only the CLI itself, so it is always offered (config "noFlatten": true turns it off).
   if (-not $cfg.noFlatten) { $toolNames += 'flatten' }
   # F-2304: proof pictures (JPEG, trimmed, RGB) and F-2306: TIFF to PDF need only the CLI too (config "noJpeg",
@@ -460,8 +461,8 @@ function Test-ExporterAlive {
 
 # Brings the exporter back when it goes quiet (2026-12-22: it stopped for hours with nothing in its log, and the
 # task's own restart setting didn't start it again). A task that isn't running is started after 5 quiet minutes. One
-# that still says Running may be on a long export, which doesn't touch alive.txt, so it gets 20 minutes, on top of the
-# 15 Invoke-Handoff already waited. Quiet time counts from when this helper first saw it, so a restart of the server
+# that still says Running may be on a long export, which doesn't touch alive.txt, so it gets 20 minutes, and the
+# main loop doesn't ask while a job is with it. Quiet time counts from when this helper first saw it, so a restart of the server
 # or the helper never counts as quiet. Tries are spaced 10, 20, 40, then 60 minutes apart (nobody signed in = it can't
 # start). A Disabled task was turned off by a person and is left alone, and InDesign itself is never closed.
 $script:exporterQuiet = $null
@@ -569,10 +570,11 @@ function Remove-HandoffDir([string]$p) {
   cmd /c rd /s /q "`"$p`"" 2>$null | Out-Null
 }
 
-# The PitStop helper's side of an InDesign job: put the file in in\<id>, wait for out\<id>\result.json from the
-# exporter (15 minutes at most), and copy the PDF it made to $pdfOut. Returns '' or a sentence for the customer.
+# The PitStop helper's side of an InDesign job, in two steps so other files are checked while InDesign works (F-5454):
+# Start-Handoff puts the file in in\<id>; Receive-Handoff, asked on every pass of the main loop, takes the PDF once the
+# exporter has written out\<id>\result.json, or gives up after 15 minutes. Both return '' or a sentence for the customer.
 # SYSTEM never deletes or writes in out\<id>, which the exporter's user owns: the exporter removes it once in\<id> is gone.
-function Invoke-Handoff($id, $src, $name, $pdfOut) {
+function Start-Handoff($id, $src, $name) {
   $key = $id -replace '[^\w.-]', '_'
   $inDir = Join-Path $handoff "in\$key"
   $outDir = Join-Path $handoff "out\$key"
@@ -597,13 +599,20 @@ function Invoke-Handoff($id, $src, $name, $pdfOut) {
   @{ name = [string]$name } | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 (Join-Path $stage 'job.json')
   if (-not (Test-PlainPath (Join-Path $handoff 'in'))) { Remove-HandoffDir $stage; throw 'the in folder is a link' }
   try { [IO.Directory]::Move($stage, $inDir) } catch { Remove-HandoffDir $stage; throw "could not hand the job over: $($_.Exception.Message)" }
+  return ''
+}
+# True once the exporter has answered or its time ($until) is up.
+function Test-HandoffDone($id, [datetime]$until) {
+  (Test-Path -LiteralPath (Join-Path $handoff "out\$($id -replace '[^\w.-]', '_')\result.json")) -or (Get-Date) -gt $until
+}
+function Receive-Handoff($id, $pdfOut) {
+  $key = $id -replace '[^\w.-]', '_'
+  $inDir = Join-Path $handoff "in\$key"
+  $outDir = Join-Path $handoff "out\$key"
+  $u = Get-IndesignSid
   try {
-    $until = (Get-Date).AddMinutes(15)
     $res = Join-Path $outDir 'result.json'
-    while (-not (Test-Path $res)) {
-      if ((Get-Date) -gt $until) { return "We couldn't make the PDF from your InDesign file in time. Prepress will take a look." }
-      Start-Sleep -Seconds 3
-    }
+    if (-not (Test-Path -LiteralPath $res)) { return "We couldn't make the PDF from your InDesign file in time. Prepress will take a look." }
     Start-Sleep -Milliseconds 500
     $pdf = Join-Path $outDir 'output.pdf'
     $refused = "We couldn't make the PDF from your InDesign file. Prepress will take a look."
@@ -1051,7 +1060,55 @@ function Get-MaxInk($pdf, $dir) {
   return 0
 }
 
+# F-5453: a changed file over 40 MB (config "bigFromMB") goes to the portal in parts, one part in memory at a time, and the
+# result names the parts; the portal takes at most 60 MB in one result. Returns the "bigfixed" text, or $null when the
+# portal can't take parts (an older portal answers 404), and the file then goes with the result as before.
+function Send-BigFile($id, $path) {
+  $q = "id=$([Uri]::EscapeDataString($id))&claim=$($script:claim)"
+  $r = $client.PostAsync("$portal/api/pitstop/big?$q", (New-Object System.Net.Http.ByteArrayContent (,(New-Object byte[] 0)))).GetAwaiter().GetResult()
+  if (-not $r.IsSuccessStatusCode) { Write-Log "big file for ${id}: the portal answered $([int]$r.StatusCode)"; return $null }
+  $start = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+  $size = [int]$start.partSize
+  if ($size -lt 5MB -or $size -gt 95MB) { return $null }
+  $q += "&upload=$([Uri]::EscapeDataString([string]$start.upload))"
+  $parts = New-Object System.Collections.ArrayList
+  $fs = [IO.File]::OpenRead($path)
+  try {
+    $buf = New-Object byte[] $size
+    $n = 0
+    while ($fs.Position -lt $fs.Length) {
+      $want = [int][Math]::Min([long]$size, $fs.Length - $fs.Position)
+      $off = 0
+      while ($off -lt $want) { $got = $fs.Read($buf, $off, $want - $off); if ($got -le 0) { throw 'the file ended early' }; $off += $got }
+      $n++
+      $etag = $null
+      foreach ($try in 1..3) {
+        $code = 0; $why = ''
+        $body = New-Object System.Net.Http.ByteArrayContent($buf, 0, $want)
+        try {
+          $pr = $client.PutAsync("$portal/api/pitstop/big?$q&n=$n", $body).GetAwaiter().GetResult()
+          $code = [int]$pr.StatusCode
+          if ($pr.IsSuccessStatusCode) { $etag = [string]($pr.Content.ReadAsStringAsync().Result | ConvertFrom-Json).etag }
+        } catch { $why = $_.Exception.Message } finally { $body.Dispose() }
+        if ($etag) { break }
+        if ($code -ge 400 -and $code -lt 500) { throw "part $n of $id not accepted ($code)" }
+        Write-Log "part $n of $id try $try failed: $(if ($code) { $code } else { $why })"
+        if ($try -lt 3) { Start-Sleep -Seconds (@(10, 30)[$try - 1]) }
+      }
+      if (-not $etag) { throw "part $n of $id not accepted after 3 tries" }
+      [void]$parts.Add(@{ n = $n; etag = $etag })
+    }
+  } finally { $fs.Dispose() }
+  Write-Log "job $id new file sent in $n parts ($([Math]::Round((Get-Item -LiteralPath $path).Length / 1MB)) MB)"
+  return (@{ upload = [string]$start.upload; parts = @($parts) } | ConvertTo-Json -Compress -Depth 4)
+}
+
 function Send-Result($id, $status, $message, $files, $fields = @{}) {
+  $bigFrom = if ($cfg.bigFromMB) { [int]$cfg.bigFromMB } else { 40 }
+  if ($script:claim -and $files.fixed -and (Test-Path -LiteralPath $files.fixed) -and (Get-Item -LiteralPath $files.fixed).Length -gt $bigFrom * 1MB) {
+    $big = Send-BigFile $id $files.fixed
+    if ($big) { $files = $files.Clone(); $files.Remove('fixed'); $fields = $fields.Clone(); $fields.bigfixed = $big }
+  }
   $form = New-Object System.Net.Http.MultipartFormDataContent
   $form.Add((New-Object System.Net.Http.StringContent $status), 'status')
   $form.Add((New-Object System.Net.Http.StringContent ([string]$message)), 'message')
@@ -1099,7 +1156,26 @@ function Find-StockLists([string[]]$names) {
   $found
 }
 
-function Invoke-Job($job) {
+# F-5450, F-5451: one Ghostscript run that writes a new PDF. Returns '' when done, else why not (for the log). A font that
+# isn't in the file makes Ghostscript load one of its own, which can change the type's look: with -OwnFonts that is a
+# stop, as "font: <the line>".
+function Invoke-GsPdf([string]$in, [string]$out, [string[]]$settings, [string]$dir, [switch]$OwnFonts) {
+  $said = Join-Path $dir 'gs-stdout.txt'
+  $gsArgs = @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=pdfwrite', '-dAutoRotatePages=/None') + $settings + @("-sOutputFile=`"$out`"", "`"$in`"")
+  $code = Invoke-Native $cfg.ghostscript $gsArgs (Join-Path $dir 'gs-stderr.txt') $said
+  if ($OwnFonts) {
+    $line = Get-Content -LiteralPath $said, (Join-Path $dir 'gs-stderr.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*(Loading|Substituting|Can''t find).*font' } | Select-Object -First 1
+    if ($line) { return "font: $line" }
+  }
+  if ($code -ne 0) { return "ghostscript ended with $code" }
+  if (-not (Test-Path -LiteralPath $out) -or (Get-Item -LiteralPath $out).Length -lt 100) { return 'ghostscript made no file' }
+  return ''
+}
+
+# F-5454: the InDesign job the exporter is working on, or $null: { job, claim, dir, until }.
+$script:indd = $null
+# $ready: an InDesign job whose PDF is due (its work folder is there already); it goes on from where Start-Handoff left it.
+function Invoke-Job($job, $ready = $null) {
   # Council 12-13: the job id names a folder that is deleted afterwards, and the file URL gets the helper's secret, so
   # both are checked: an id of letters, digits, _ and - only, and a file on this helper's own portal over HTTPS.
   $jid = [string]$job.id
@@ -1112,10 +1188,14 @@ function Invoke-Job($job) {
   }
   $dir = Join-Path $work $jid
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $waiting = $false
   try {
     $in = Join-Path $dir 'input.pdf'
-    $bytes = $client.GetByteArrayAsync($job.file).Result
-    [IO.File]::WriteAllBytes($in, $bytes)
+    if (-not $ready) {
+      $bytes = $client.GetByteArrayAsync($job.file).Result
+      [IO.File]::WriteAllBytes($in, $bytes)
+      $bytes = $null
+    }
     $report = Join-Path $dir 'report.json'
     $task = Join-Path $dir 'task.xml'
     $fix = $job.mode -eq 'fix'
@@ -1130,9 +1210,16 @@ function Invoke-Job($job) {
     if ($fix -and $job.fixes) { $applied = @(Find-StockLists @($job.fixes)) }
     if ($fix) { if ($applied.Count) { $mutators += @($applied | ForEach-Object { $_.path }) } else { $mutators += $cfg.actionList } }
     if ($tool -and $job.tool -eq 'indd') {
-      $src = Join-Path $dir 'input.src'
-      Move-Item -Force $in $src
-      $why = Invoke-Handoff $job.id $src $job.name $in
+      if (-not $ready) {
+        $src = Join-Path $dir 'input.src'
+        Move-Item -Force $in $src
+        $why = Start-Handoff $job.id $src $job.name
+        if (-not $why) {
+          $script:indd = [pscustomobject]@{ job = $job; claim = $script:claim; dir = $dir; until = (Get-Date).AddMinutes(15) }
+          $waiting = $true
+          return
+        }
+      } else { $why = Receive-Handoff $job.id $in }
       if ($why) { Send-Result $job.id 'error' $why @{}; Write-Log "job $($job.id) indesign: $why"; return }
     } elseif ($tool -and $job.tool -eq 'topdf') {
       # F-1505: the file is EPS or PostScript: Ghostscript makes the PDF, which is then checked like any PDF.
@@ -1167,6 +1254,33 @@ function Invoke-Job($job) {
       }
       Send-Result $job.id 'ok' '' $files $fields
       Write-Log "job $($job.id) separations: $i plates"
+      return
+    } elseif ($tool -and $job.tool -eq 'outline') {
+      # F-5450: type becomes shapes; page boxes, spot colors, overprint and pictures stay as they are. Then it's checked.
+      $src = Join-Path $dir 'input.src'
+      Move-Item -Force $in $src
+      $why = Invoke-GsPdf $src $in @('-dNoOutputFonts', '-dColorConversionStrategy=/LeaveColorUnchanged', '-dPreserveOverprintSettings=true',
+        '-dDownsampleColorImages=false', '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false',
+        '-dAutoFilterColorImages=false', '-dAutoFilterGrayImages=false', '-dColorImageFilter=/FlateEncode', '-dGrayImageFilter=/FlateEncode') $dir -OwnFonts
+      if ($why) {
+        $say = if ($why.StartsWith('font:')) { "A font this file uses isn't in the file, so its type can't be turned into outlines. Export the PDF again with all fonts embedded." } else { "We couldn't turn this file's type into outlines. Prepress will take a look." }
+        Send-Result $job.id 'error' $say @{}
+        Write-Log "job $($job.id) outline: $why"
+        return
+      }
+    } elseif ($tool -and $job.tool -eq 'small') {
+      # F-5451: pictures at 150 ppi in screen colors, cut at the trim. To look at and send: it isn't checked.
+      $small = Join-Path $dir 'small.pdf'
+      $why = Invoke-GsPdf $in $small @('-dPDFSETTINGS=/ebook', '-sColorConversionStrategy=sRGB', '-dUseTrimBox') $dir
+      if (-not $why -and (Get-Item -LiteralPath $small).Length -ge (Get-Item -LiteralPath $in).Length) { $why = 'no smaller' }
+      if ($why) {
+        $say = if ($why -eq 'no smaller') { "This file is already about as small as it can be." } else { "We couldn't make a small copy of this file. Prepress will take a look." }
+        Send-Result $job.id 'error' $say @{}
+        Write-Log "job $($job.id) small copy: $why"
+        return
+      }
+      Send-Result $job.id 'ok' '' @{ fixed = $small } @{}
+      Write-Log "job $($job.id) small copy: $((Get-Item -LiteralPath $in).Length) to $((Get-Item -LiteralPath $small).Length) bytes"
       return
     } elseif ($tool -and $job.tool -eq 'flatten') {
       # F-2301: transparency flattened by the CLI, then checked against the profile like any tool's copy.
@@ -1230,7 +1344,7 @@ function Invoke-Job($job) {
     if ($out -and -not (Test-Path $out)) { Copy-Item $in $out }
     $files = @{ report = $report }
     if ($repPdf -and (Test-Path $repPdf)) { $files.reportpdf = $repPdf }
-    if ($fix -or $tool) { $files.fixed = $out }
+    if ($fix -or ($tool -and -not $gwg)) { $files.fixed = $out }   # a gwg check changes nothing, so nothing goes back
     $pngs = @(Get-Previews $(if ($fix -or $tool) { $out } else { $in }) $dir)
     $i = 0
     foreach ($p in ($pngs | Select-Object -First $(if ([int]$cfg.maxPreviews -gt 0) { [int]$cfg.maxPreviews } else { 4 }))) { $i++; $files["preview$i"] = $p.FullName }
@@ -1244,7 +1358,7 @@ function Invoke-Job($job) {
     Write-Log "job $($job.id) error: $($_.Exception.Message)"
     try { Send-Result $job.id 'error' 'The preflight helper hit a problem with this file.' @{} } catch {}
   } finally {
-    if (-not $cfg.keepWork) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
+    if (-not $cfg.keepWork -and -not $waiting) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
   }
 }
 
@@ -1319,11 +1433,17 @@ Get-ChildItem -LiteralPath $work -Directory -ErrorAction SilentlyContinue | Wher
 $pollSeconds = if ([int]$cfg.pollSeconds -gt 0) { [int]$cfg.pollSeconds } else { 15 }
 do {
   try { Sync-Exporter } catch { Write-Log "exporter setup error: $($_.Exception.Message)" }
-  if ($script:exporterOk) { try { Restore-Exporter } catch { Write-Log "exporter restart error: $($_.Exception.Message)" } }
+  if ($script:indd -and (Test-HandoffDone $script:indd.job.id $script:indd.until)) {
+    # F-5454: the exporter has answered (or ran out of time): finish that file under its own claim.
+    $d = $script:indd; $script:indd = $null
+    Invoke-Job $d.job $d
+  }
+  # Not while a job is with the exporter: a long export doesn't touch alive.txt, and isn't quiet.
+  if ($script:exporterOk -and -not $script:indd) { try { Restore-Exporter } catch { Write-Log "exporter restart error: $($_.Exception.Message)" } }
   # One InDesign job, on its own lane, while the exporter is alive; then always one ordinary job, so an
   # InDesign backlog never holds up regular PDF checks.
   $busy = $false
-  if ($inddClient -and $script:exporterOk -and (Test-ExporterAlive)) {
+  if ($inddClient -and -not $script:indd -and $script:exporterOk -and (Test-ExporterAlive)) {
     try {
       $ir = $inddClient.GetAsync("$portal/api/pitstop/next?only=indd").Result
       if ([int]$ir.StatusCode -eq 200) { Invoke-Job ($ir.Content.ReadAsStringAsync().Result | ConvertFrom-Json); $busy = $true }
@@ -1337,7 +1457,7 @@ do {
       continue   # ask again right away while work is waiting
     } elseif ([int]$r.StatusCode -eq 204) {
       $v = $null
-      if (-not $Once -and $r.Headers.TryGetValues('X-Helper-Script', [ref]$v)) {
+      if (-not $Once -and -not $script:indd -and $r.Headers.TryGetValues('X-Helper-Script', [ref]$v)) {
         try { Update-FromPortal ([string]@($v)[0]) } catch { Write-Log "auto-update error: $($_.Exception.Message)" }
       }
     } else {
@@ -1345,5 +1465,5 @@ do {
     }
   } catch { Write-Log "poll error: $($_.Exception.Message)" }
   if ($busy) { continue }
-  if (-not $Once) { Start-Sleep -Seconds $pollSeconds }
-} while (-not $Once)
+  if ($script:indd) { Start-Sleep -Seconds 3 } elseif (-not $Once) { Start-Sleep -Seconds $pollSeconds }
+} while (-not $Once -or $script:indd)
