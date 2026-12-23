@@ -124,6 +124,11 @@ The task runs at the normal (not elevated) level, so it can use the InDesign som
 customer's document without a window, never touches other open documents, puts back the settings it changes, closes
 its document without saving, and quits only an InDesign it started itself, once no document is open.
 
+When the exporter goes quiet, the PitStop helper starts its task again: after 5 minutes when the task isn't running,
+after 20 when it says it is (a long export is quiet too). Tries are 10, 20, 40, then 60 minutes apart, and `helper.log`
+gets the task's state and last result each time. To keep the exporter off, disable its task; a disabled task is left
+alone. `Test-ExporterRestart.ps1` checks these rules with stand-ins, and changes nothing on the machine.
+
 ## Standard fixes (F-1552, F-1553)
 With `AUTOFIX_LISTS_ENABLED` on in the portal, a fix job carries `fixes`: names of PitStop Server's own action lists, in
 order, picked from what the original's check found. The helper indexes `*.eal` files under config `stockActionLists`
