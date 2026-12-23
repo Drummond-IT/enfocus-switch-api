@@ -65,6 +65,17 @@ With the same `"ghostscript"` setting the helper also reports tool `seps` (F-215
 writes one 36 dpi gray plate a color for the first 6 pages (PackBits TIFFs, at most 48), sent back as `plate1`..`plateN`
 with `plateinfo1`..`plateinfoN` = `page|plate name`. The portal draws the plates and the ink total in the browser.
 
+The same setting also adds two tools (check them with `Test-FileTools.ps1`):
+
+- `outline` (F-5450): all type becomes shapes; page boxes, spot colors, overprint and picture resolution are kept, and the
+  copy is checked against the profile. A font that isn't in the file would be swapped for one of Ghostscript's own, so
+  such a file is refused. So is a page whose crop box cuts into its bleed: Ghostscript leaves out art past the crop.
+- `small` (F-5451): a copy to email, in screen colors with pictures at 150 ppi, cut at the trim. It isn't checked.
+
+A changed file over 40 MB (config `bigFromMB`) is sent to the portal in parts (`/api/pitstop/big`, F-5453); one result
+carries at most 60 MB. While InDesign works on a package the helper keeps checking other files, and takes the PDF when it's
+ready, within 15 minutes (F-5454).
+
 The helper always reports tool `flatten` (F-2301), which needs only the CLI: the file's transparency is flattened
 (raster/vector balance 75, vectors 1200 ppi, gradients 300 ppi; config `flatten` changes them) and the copy is checked
 against the profile. Config `"noFlatten": true` stops offering it.
