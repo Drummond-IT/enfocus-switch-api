@@ -1065,9 +1065,21 @@ function Get-MaxInk($pdf, $dir) {
 # portal can't take parts (an older portal answers 404), and the file then goes with the result as before.
 function Send-BigFile($id, $path) {
   $q = "id=$([Uri]::EscapeDataString($id))&claim=$($script:claim)"
-  $r = $client.PostAsync("$portal/api/pitstop/big?$q", (New-Object System.Net.Http.ByteArrayContent (,(New-Object byte[] 0)))).GetAwaiter().GetResult()
-  if (-not $r.IsSuccessStatusCode) { Write-Log "big file for ${id}: the portal answered $([int]$r.StatusCode)"; return $null }
-  $start = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+  $start = $null
+  foreach ($try in 1..3) {
+    $code = 0; $why = ''
+    try {
+      $r = $client.PostAsync("$portal/api/pitstop/big?$q", (New-Object System.Net.Http.ByteArrayContent (,(New-Object byte[] 0)))).GetAwaiter().GetResult()
+      $code = [int]$r.StatusCode
+      if ($r.IsSuccessStatusCode) { $start = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json }
+    } catch { $why = $_.Exception.Message }
+    if ($start) { break }
+    if ($code -eq 404) { Write-Log "big file for ${id}: this portal takes no parts"; return $null }
+    if ($code -ge 400 -and $code -lt 500) { throw "big file for $id not accepted ($code)" }
+    Write-Log "big file for $id try $try failed: $(if ($code) { $code } else { $why })"
+    if ($try -lt 3) { Start-Sleep -Seconds (@(10, 30)[$try - 1]) }
+  }
+  if (-not $start) { throw "big file for $id not accepted after 3 tries" }
   $size = [int]$start.partSize
   if ($size -lt 5MB -or $size -gt 95MB) { return $null }
   $q += "&upload=$([Uri]::EscapeDataString([string]$start.upload))"
@@ -1109,32 +1121,31 @@ function Send-Result($id, $status, $message, $files, $fields = @{}) {
     $big = Send-BigFile $id $files.fixed
     if ($big) { $files = $files.Clone(); $files.Remove('fixed'); $fields = $fields.Clone(); $fields.bigfixed = $big }
   }
-  $form = New-Object System.Net.Http.MultipartFormDataContent
-  $form.Add((New-Object System.Net.Http.StringContent $status), 'status')
-  $form.Add((New-Object System.Net.Http.StringContent ([string]$message)), 'message')
-  foreach ($k in $fields.Keys) { $form.Add((New-Object System.Net.Http.StringContent ([string]$fields[$k])), $k) }
-  foreach ($k in $files.Keys) {
-    $path = $files[$k]
-    if (-not $path -or -not (Test-Path $path)) { continue }
-    $c = New-Object System.Net.Http.ByteArrayContent (,[IO.File]::ReadAllBytes($path))
-    $form.Add($c, $k, (Split-Path $path -Leaf))
-  }
   # Council 12-13: a network blip or a portal 5xx after a long run shouldn't lose the result: up to 3 tries, 10 and
   # 30 seconds apart. A 4xx (the claim is gone, or the body is refused) isn't retried.
   $url = "$portal/api/pitstop/result?id=$([Uri]::EscapeDataString($id))"
   # OI-706: name this claim, so a late result from an earlier claim of the same file is turned away by the portal.
   if ($script:claim) { $url += "&claim=$($script:claim)" }
-  try {
-    foreach ($try in 1..3) {
-      $code = 0; $why = ''
-      try { $r = $client.PostAsync($url, $form).GetAwaiter().GetResult(); $code = [int]$r.StatusCode; $r.Dispose() } catch { $why = $_.Exception.Message }
-      if ($code -ge 200 -and $code -lt 300) { return }
-      if ($code -ge 400 -and $code -lt 500) { throw "result for $id not accepted ($code)" }
-      Write-Log "result for $id try $try failed: $(if ($code) { $code } else { $why })"
-      if ($try -lt 3) { Start-Sleep -Seconds (@(10, 30)[$try - 1]) }
+  foreach ($try in 1..3) {
+    # Windows PowerShell's HttpClient disposes what it sent, so each try builds the body again.
+    $form = New-Object System.Net.Http.MultipartFormDataContent
+    $form.Add((New-Object System.Net.Http.StringContent $status), 'status')
+    $form.Add((New-Object System.Net.Http.StringContent ([string]$message)), 'message')
+    foreach ($k in $fields.Keys) { $form.Add((New-Object System.Net.Http.StringContent ([string]$fields[$k])), $k) }
+    foreach ($k in $files.Keys) {
+      $path = $files[$k]
+      if (-not $path -or -not (Test-Path $path)) { continue }
+      $c = New-Object System.Net.Http.ByteArrayContent (,[IO.File]::ReadAllBytes($path))
+      $form.Add($c, $k, (Split-Path $path -Leaf))
     }
-    throw "result for $id not accepted after 3 tries"
-  } finally { $form.Dispose() }
+    $code = 0; $why = ''
+    try { $r = $client.PostAsync($url, $form).GetAwaiter().GetResult(); $code = [int]$r.StatusCode; $r.Dispose() } catch { $why = $_.Exception.Message } finally { $form.Dispose() }
+    if ($code -ge 200 -and $code -lt 300) { return }
+    if ($code -ge 400 -and $code -lt 500) { throw "result for $id not accepted ($code)" }
+    Write-Log "result for $id try $try failed: $(if ($code) { $code } else { $why })"
+    if ($try -lt 3) { Start-Sleep -Seconds (@(10, 30)[$try - 1]) }
+  }
+  throw "result for $id not accepted after 3 tries"
 }
 
 # F-1552: a fix job may name PitStop Server's own action lists to run ("fixes", in order). Each is found by file name in
@@ -1163,13 +1174,38 @@ function Invoke-GsPdf([string]$in, [string]$out, [string[]]$settings, [string]$d
   $said = Join-Path $dir 'gs-stdout.txt'
   $gsArgs = @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=pdfwrite', '-dAutoRotatePages=/None') + $settings + @("-sOutputFile=`"$out`"", "`"$in`"")
   $code = Invoke-Native $cfg.ghostscript $gsArgs (Join-Path $dir 'gs-stderr.txt') $said
+  $lines = @(Get-Content -LiteralPath $said, (Join-Path $dir 'gs-stderr.txt') -ErrorAction SilentlyContinue)
+  # Art it couldn't draw is left out of the new file, and it still ends with 0.
+  $bad = $lines | Where-Object { $_ -match '\*\*\*\* Error|Output may be incorrect' } | Select-Object -First 1
+  if ($bad) { return "damaged: $bad" }
   if ($OwnFonts) {
-    $line = Get-Content -LiteralPath $said, (Join-Path $dir 'gs-stderr.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*(Loading|Substituting|Can''t find).*font' } | Select-Object -First 1
+    $line = $lines | Where-Object { $_ -match '^\s*(Loading|Substituting|Can''t find).*font' } | Select-Object -First 1
     if ($line) { return "font: $line" }
   }
   if ($code -ne 0) { return "ghostscript ended with $code" }
   if (-not (Test-Path -LiteralPath $out) -or (Get-Item -LiteralPath $out).Length -lt 100) { return 'ghostscript made no file' }
   return ''
+}
+
+# Pure: true when a page's crop box cuts into its bleed (or, with no bleed box, into the page). Ghostscript leaves out art
+# past the crop box, so an outlined copy of such a page would lose its bleed. $lines is what "-dPDFINFO" prints, one
+# "Page n MediaBox: [..] CropBox: [..] BleedBox: [..] TrimBox: [..]" line a page. No page lines counts as cut too.
+function Test-CropCuts([string[]]$lines) {
+  $pages = 0
+  foreach ($l in $lines) {
+    if ($l -notmatch '^\s*Page \d+ MediaBox:') { continue }
+    $pages++
+    $box = @{}
+    foreach ($m in [regex]::Matches($l, '(Media|Crop|Bleed)Box: \[([-\d. ]+)\]')) {
+      $v = @($m.Groups[2].Value.Trim() -split '\s+' | ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) })
+      if ($v.Count -eq 4) { $box[$m.Groups[1].Value] = @([Math]::Min($v[0], $v[2]), [Math]::Min($v[1], $v[3]), [Math]::Max($v[0], $v[2]), [Math]::Max($v[1], $v[3])) }
+    }
+    if (-not $box.Media) { return $true }
+    if (-not $box.Crop) { continue }
+    $need = if ($box.Bleed) { $box.Bleed } else { $box.Media }
+    if ($box.Crop[0] -gt $need[0] + 0.5 -or $box.Crop[1] -gt $need[1] + 0.5 -or $box.Crop[2] -lt $need[2] - 0.5 -or $box.Crop[3] -lt $need[3] - 0.5) { return $true }
+  }
+  return ($pages -eq 0)
 }
 
 # F-5454: the InDesign job the exporter is working on, or $null: { job, claim, dir, until }.
@@ -1259,19 +1295,23 @@ function Invoke-Job($job, $ready = $null) {
       # F-5450: type becomes shapes; page boxes, spot colors, overprint and pictures stay as they are. Then it's checked.
       $src = Join-Path $dir 'input.src'
       Move-Item -Force $in $src
-      $why = Invoke-GsPdf $src $in @('-dNoOutputFonts', '-dColorConversionStrategy=/LeaveColorUnchanged', '-dPreserveOverprintSettings=true',
+      $boxes = Join-Path $dir 'gs-boxes.txt'
+      $null = Invoke-Native $cfg.ghostscript @('-dSAFER', '-dBATCH', '-dNOPAUSE', '-dNODISPLAY', '-dPDFINFO', "`"$src`"") (Join-Path $dir 'gs-stderr.txt') $boxes
+      $why = if (Test-CropCuts @(Get-Content -LiteralPath $boxes, (Join-Path $dir 'gs-stderr.txt') -ErrorAction SilentlyContinue)) { 'cropped: the crop box cuts into the bleed, or the boxes could not be read' } else { '' }
+      if (-not $why) { $why = Invoke-GsPdf $src $in @('-dNoOutputFonts', '-dColorConversionStrategy=/LeaveColorUnchanged', '-dPreserveOverprintSettings=true',
         '-dDownsampleColorImages=false', '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false',
-        '-dAutoFilterColorImages=false', '-dAutoFilterGrayImages=false', '-dColorImageFilter=/FlateEncode', '-dGrayImageFilter=/FlateEncode') $dir -OwnFonts
+        '-dAutoFilterColorImages=false', '-dAutoFilterGrayImages=false', '-dColorImageFilter=/FlateEncode', '-dGrayImageFilter=/FlateEncode') $dir -OwnFonts }
       if ($why) {
-        $say = if ($why.StartsWith('font:')) { "A font this file uses isn't in the file, so its type can't be turned into outlines. Export the PDF again with all fonts embedded." } else { "We couldn't turn this file's type into outlines. Prepress will take a look." }
+        $say = if ($why.StartsWith('font:')) { "A font this file uses isn't in the file, so its type can't be turned into outlines. Export the PDF again with all fonts embedded." } elseif ($why.StartsWith('cropped:')) { "This PDF is cropped, so its outlined copy would lose its bleed. Export it again without cropping the pages." } else { "We couldn't turn this file's type into outlines. Prepress will take a look." }
         Send-Result $job.id 'error' $say @{}
         Write-Log "job $($job.id) outline: $why"
         return
       }
     } elseif ($tool -and $job.tool -eq 'small') {
-      # F-5451: pictures at 150 ppi in screen colors, cut at the trim. To look at and send: it isn't checked.
+      # F-5451: pictures at 150 ppi in screen colors, cut at the trim (the crop box on a page with no trim
+      # box). To look at and send: it isn't checked.
       $small = Join-Path $dir 'small.pdf'
-      $why = Invoke-GsPdf $in $small @('-dPDFSETTINGS=/ebook', '-sColorConversionStrategy=sRGB', '-dUseTrimBox') $dir
+      $why = Invoke-GsPdf $in $small @('-dPDFSETTINGS=/ebook', '-sColorConversionStrategy=sRGB', '-dUseCropBox', '-dUseTrimBox') $dir
       if (-not $why -and (Get-Item -LiteralPath $small).Length -ge (Get-Item -LiteralPath $in).Length) { $why = 'no smaller' }
       if ($why) {
         $say = if ($why -eq 'no smaller') { "This file is already about as small as it can be." } else { "We couldn't make a small copy of this file. Prepress will take a look." }
@@ -1450,7 +1490,9 @@ do {
     } catch { Write-Log "indesign poll error: $($_.Exception.Message)" }
   }
   try {
-    $r = $client.GetAsync("$portal/api/pitstop/next").Result
+    # F-5454: names the InDesign job still being made, so the portal keeps its claim open.
+    $holding = if ($script:indd -and $script:indd.claim) { "?holding=$($script:indd.job.id)&claim=$($script:indd.claim)" } else { '' }
+    $r = $client.GetAsync("$portal/api/pitstop/next$holding").Result
     if ([int]$r.StatusCode -eq 200) {
       $job = $r.Content.ReadAsStringAsync().Result | ConvertFrom-Json
       Invoke-Job $job

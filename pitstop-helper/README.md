@@ -69,7 +69,7 @@ The same setting also adds two tools (check them with `Test-FileTools.ps1`):
 
 - `outline` (F-5450): all type becomes shapes; page boxes, spot colors, overprint and picture resolution are kept, and the
   copy is checked against the profile. A font that isn't in the file would be swapped for one of Ghostscript's own, so
-  such a file is refused.
+  such a file is refused. So is a page whose crop box cuts into its bleed: Ghostscript leaves out art past the crop.
 - `small` (F-5451): a copy to email, in screen colors with pictures at 150 ppi, cut at the trim. It isn't checked.
 
 A changed file over 40 MB (config `bigFromMB`) is sent to the portal in parts (`/api/pitstop/big`, F-5453); one result
