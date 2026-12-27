@@ -187,6 +187,18 @@ Everything lives in `C:\ProgramData\DrummondPitStopHelper` (SYSTEM and Administr
 - Checking and rendering images in one CLI run fails with error 103, so previews are a second run.
 - switch03 reaches the test portal over HTTPS.
 
+## Color comparison (D1350, OI-1880)
+
+`Compare-CmykSource.ps1` shows how far the CMYK from SWOP v2, the setting in most Switch flows, is from the CMYK our house
+profile makes. It works on copies of up to 20 PDFs in a new folder, and doesn't use the helper, its settings or its tasks:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File Compare-CmykSource.ps1 -From <folder of PDFs> -Work <new folder>
+```
+
+`results.csv` in the work folder has one line per file: the share of inked area that changed by more than 2%, the average and
+99th percentile ink difference, and the heaviest ink with each profile. Delete the work folder when done.
+
 ## Live helper (D631 a)
 
 A second helper serves the live site (app.drummond.com) beside the test one. In an elevated PowerShell on switch03:
